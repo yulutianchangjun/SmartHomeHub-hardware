@@ -1,12 +1,18 @@
 #pragma once
 
-// Centralized, typed configuration for the SmartEnvHub terminal.
+// Centralized, typed COMPILE-TIME DEFAULTS for the SmartHomeHub terminal.
 //
-// Everything tunable lives here (credentials in the optional secrets.h):
-// pin assignments, MQTT broker host/port, Wi-Fi/SNTP endpoints, device
-// identity and MQTT timings.
+// NETWORK TOPOLOGY: this firmware is an MQTT 5.0 client of an EMQX MQTT
+// broker. It does NOT call the Spring Boot backend's HTTP API. The device and
+// the backend exchange business messages only through EMQX topics.
 //
-// Override order (highest priority first):
+// Normal network setup is local and runtime: Wi-Fi, EMQX broker host/port/
+// username/password, deviceId and SNTP are entered in the SoftAP captive
+// portal and persisted in NVS. See README.md ("本地配网"). Serial commands
+// `provision` / `clear` re-open the portal or wipe the stored record.
+//
+// Runtime NVS provisioning record > the build-time values below.
+// Build-time defaults themselves follow this order (highest first):
 //   1. APP_* environment variables handled by scripts/load_build_config.py.
 //   2. include/secrets.h (copy include/secrets.example.h; git-ignored).
 //   3. The defaults below.
@@ -35,8 +41,9 @@
 // ---------------------------------------------------------------------------
 // Wi-Fi and SNTP
 // ---------------------------------------------------------------------------
-// Empty defaults let the firmware compile without credentials. At boot it
-// reports a configuration error and stays offline instead of guessing.
+// Empty defaults let the firmware compile without credentials. With no NVS
+// provisioning record and an empty SSID it enters the non-blocking local
+// setup portal instead of guessing.
 #ifndef APP_WIFI_SSID
 #define APP_WIFI_SSID ""
 #endif
@@ -48,28 +55,26 @@
 #endif
 
 // ---------------------------------------------------------------------------
-// MQTT broker
+// EMQX MQTT broker (NOT the Spring Boot HTTP backend)
 // ---------------------------------------------------------------------------
-// LOCAL LAN TESTING: change APP_MQTT_HOST to the IP of the machine running
-// the MQTT broker. The default below is only a placeholder. DHCP can change
-// the LAN address at any time, so this is the single line to edit before
-// rebuilding when the broker's address changes.
+// APP_MQTT_HOST is the hostname or IPv4 of the EMQX broker only. It is a bare
+// host (no "mqtt://" scheme, ":port" or path); the port is APP_MQTT_PORT.
+// Typical values: the LAN address of a local EMQX development container, or
+// an EMQX Cloud deployment hostname. This firmware has no TLS support, so only
+// a plaintext MQTT listener (typically 1883) works.
 //
-// FUTURE PUBLIC ENDPOINT: the planned public broker IP is 43.108.33.215.
-// To use it, either set the host here or override APP_MQTT_HOST=43.108.33.215
-// in the build environment, then rebuild/upload. This firmware opens a
-// plaintext (non-TLS) MQTT connection; the broker and any router/firewall
-// port forwarding must allow that endpoint and port.
-//
-// APP_MQTT_HOST is a bare hostname or IPv4 address: no "mqtt://" scheme, no
-// ":port", no path. The port is configured separately as APP_MQTT_PORT.
+// The default host is intentionally empty: do not silently connect to a
+// public/anonymous broker or to the backend. Provide an EMQX endpoint through
+// the first-boot provisioning portal, or set the build-time default here /
+// through APP_MQTT_HOST and APP_MQTT_PORT for a seeded install.
 #ifndef APP_MQTT_HOST
-#define APP_MQTT_HOST "192.168.1.10"  // <-- LOCAL LAN BROKER: edit this line
+#define APP_MQTT_HOST ""
 #endif
 #ifndef APP_MQTT_PORT
 #define APP_MQTT_PORT 1883
 #endif
-// Leave both empty if the broker allows anonymous clients (development only).
+// EMQX broker credentials. Leave both empty only if that broker permits
+// anonymous clients (development only). Never commit real credentials.
 #ifndef APP_MQTT_USERNAME
 #define APP_MQTT_USERNAME ""
 #endif
@@ -98,7 +103,8 @@ struct WifiConfig {
   const char* sntpServer;
 };
 
-struct MqttConfig {
+// Describes the EMQX MQTT broker endpoint, never a Spring Boot HTTP server.
+struct EmqxBrokerConfig {
   const char* host;
   std::uint16_t port;
   const char* username;
@@ -148,7 +154,7 @@ struct MqttTuning {
 
 inline constexpr WifiConfig kWifiConfig{APP_WIFI_SSID, APP_WIFI_PASSWORD,
                                         APP_SNTP_SERVER};
-inline constexpr MqttConfig kMqttConfig{
+inline constexpr EmqxBrokerConfig kEmqxBrokerConfig{
     APP_MQTT_HOST, static_cast<std::uint16_t>(APP_MQTT_PORT), APP_MQTT_USERNAME,
     APP_MQTT_PASSWORD};
 inline constexpr DeviceConfig kDeviceConfig{
@@ -167,16 +173,16 @@ inline constexpr MqttTuning kMqttTuning{
 
 struct AppConfig {
   WifiConfig wifi;
-  MqttConfig mqtt;
+  EmqxBrokerConfig emqxBroker;
   DeviceConfig device;
   HardwareConfig hardware;
   SensorConfig sensors;
   MqttTuning mqttTuning;
 };
 
-inline constexpr AppConfig kAppConfig{kWifiConfig, kMqttConfig, kDeviceConfig,
-                                      kHardwareConfig, kSensorConfig,
-                                      kMqttTuning};
+inline constexpr AppConfig kAppConfig{kWifiConfig, kEmqxBrokerConfig,
+                                      kDeviceConfig, kHardwareConfig,
+                                      kSensorConfig, kMqttTuning};
 inline constexpr int kMqttBufferBytes = 8192;
 
 static_assert(kHardwareConfig.fanGpio == 26,
@@ -216,8 +222,9 @@ static_assert(kSensorConfig.presenceGpio != 12 &&
                   kSensorConfig.i2cSclGpio != 17,
               "GPIO12 is forbidden and UART2 GPIO16/17 must stay untouched.");
 
-// Runtime validation for string settings (empty/malformed values make the
-// firmware stay safely offline). Returns true when the configuration is usable.
+// Runtime validation for string settings using the same rules as local
+// provisioning. Empty/malformed values make App enter the non-blocking setup
+// portal (fan/buzzer LOW), not connect to an unknown broker.
 bool validateConfig(const AppConfig& config, std::string& error);
 
 }  // namespace app

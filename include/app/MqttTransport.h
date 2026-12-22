@@ -13,6 +13,7 @@
 #include <wolfmqtt/mqtt_client.h>
 
 #include "app/AppConfig.h"
+#include "app/IMqttTransport.h"
 
 namespace app {
 
@@ -21,41 +22,30 @@ namespace app {
 // reassembly. It never touches the fan or the device state: received complete
 // PUBLISH packets are queued here and handed to App for protocol handling.
 // wolfMQTT is synchronous and runs only in the Arduino loop task.
-class MqttTransport {
+class MqttTransport final : public IMqttTransport {
  public:
-  struct Inbound {
-    std::string topic;
-    std::string payload;
-  };
-
-  enum class PollResult {
-    kTimeout,
-    kMessage,
-    kError,
-  };
-
-  MqttTransport(const MqttConfig& config, const MqttTuning& tuning);
+  MqttTransport(const EmqxBrokerConfig& config, const MqttTuning& tuning);
 
   // Initialize a fresh client, connect TCP and complete MQTT 5.0 CONNECT.
   bool connect(const std::string& clientId, const std::string& willTopic,
-               const std::string& willPayload);
+               const std::string& willPayload) override;
 
   // Tear down the current client/socket (optionally sending DISCONNECT).
-  void close(bool graceful);
+  void close(bool graceful) override;
 
-  bool isInitialized() const { return initialized_; }
-  bool isConnected() const { return connected_; }
+  bool isInitialized() const override { return initialized_; }
+  bool isConnected() const override { return connected_; }
 
   bool publish(const std::string& topic, const std::string& payload,
-               bool retain);
-  bool subscribe(const std::vector<std::string>& filters);
+               bool retain) override;
+  bool subscribe(const std::vector<std::string>& filters) override;
 
   // One non-blocking-ish poll for an inbound packet. On kError the caller
   // should tear down the session and schedule a reconnect.
-  PollResult poll(int timeoutMs);
+  PollResult poll(int timeoutMs) override;
 
   // Pop a complete inbound PUBLISH that was queued by the message callback.
-  bool popInbound(Inbound& out);
+  bool popInbound(Inbound& out) override;
 
  private:
   static int networkConnect(void* context, const char* host, word16 port,
@@ -75,7 +65,7 @@ class MqttTransport {
   void enqueueInbound(Inbound&& message);
   uint16_t nextPacketId();
 
-  const MqttConfig& config_;
+  const EmqxBrokerConfig& config_;
   const MqttTuning& tuning_;
 
   WiFiClient net_;

@@ -17,7 +17,7 @@ const char* mqttRcText(int rc) { return MqttClient_ReturnCodeToString(rc); }
 
 }  // namespace
 
-MqttTransport::MqttTransport(const MqttConfig& config,
+MqttTransport::MqttTransport(const EmqxBrokerConfig& config,
                              const MqttTuning& tuning)
     : config_(config), tuning_(tuning) {
   rxPayload_.reserve(app::kMaxPayloadBytes);

@@ -1,22 +1,45 @@
-# SmartEnvHub Phase 4 — ESP32 本地自动化引擎（保留 Phase 3 遥测与运行配置）
+# SmartHomeHub 固件 — ESP32 本地配网、EMQX MQTT 5.0 与本地自动化
 
-本目录是 Phase 4 的 ESP32（`esp32dev`，Arduino framework）固件。在保留 Phase 2
-风扇安全控制闭环与 Phase 3 环境采样、`telemetry`、retained `config` 的基础上，新增
-retained `automation` 快照的严格校验、版本门禁、NVS 持久化与 DEVICE 本地规则引擎：
-仅在新有效采样上按 `priority ASC, ruleId ASC` 评估，支持迟滞、活跃边沿、冷却、
-能力白名单及 `automation_applied` / `automation_executed` 事件。当前固件**实际可执行**
-的本地动作只有 `fan.setPower`（复用 `FanControl` 与 `DeviceState`）；其余五个动作已完成
-协议白名单解析与能力校验，但对应执行器未启用。仍无除 `fan.setPower` 外的远程控制能力。
+本目录是 SmartHomeHub 终端的 ESP32（`esp32dev`，Arduino framework）固件。它保留了
+Phase 2–4 已实现的风扇控制、环境采样与 `telemetry`、运行配置、DEVICE 本地自动化及
+MQTT 5.0 线上协议；**本轮（Phase 7 启动前工作）只增加设备本地的配网/配置入口、
+NVS 持久化和抽象接口，没有增加新的线上消息类型，没有改动 `docs/` 或协议 schema。**
+线上行为仍只有已存在的主题与消息契约。
 
-模块化结构保持 Phase 2 的拆分：`src/main.cpp` 仍为 19 行，`setup()`/`loop()` 仅调用
-`app::App::instance()` 的 `begin()` / `loop()`；纯逻辑放在 `lib/app_core`，host Unity
-用例共 45 个（Phase 2: 15、Phase 3: 15、Phase 4: 15）。
+**网络拓扑（不是“固件连 Spring 后端”）**
 
-**验证边界（请先读）**：2026-12-22 已在本机实际完成 Phase 4 的 `pio run -e esp32dev`
-编译、`pio test -e host` 单元测试（45/45）以及 26 条生成载荷的 JSON Schema 校验。
-**没有**烧录或连接真机：未实测 Wi-Fi 关联、SNTP 校时、真实 MQTT5 broker 握手/PUBACK、
-LWT、GPIO 电压，也**未实测**任何 I²C 传感器读数、I²C 地址扫描结果、LD2410C OUT
-电平/极性或 NVS 断电恢复。详细数字和未验证项见下文。
+```text
+ESP32 固件 ── Wi-Fi STA ── MQTT 5.0（明文 TCP）──▶ EMQX MQTT Broker ◀── MQTT ── Spring Boot 后端
+       ╰──────────── 不访问任何 HTTP API；没有后端地址或登录配置 ────────────╯
+```
+
+固件是 **EMQX 的 MQTT 客户端**。配网里填写的 `brokerHost` / `brokerPort` /
+`brokerUsername` / `brokerPassword` 都是 EMQX（或部署者提供的兼容 MQTT 5.0 broker）
+的地址和凭据，**不是** Spring Boot 服务的地址、端口或登录凭据。设备与后端只通过
+EMQX 的主题交换业务消息；固件不调用后端的 HTTP API，也不负责部署或配置 EMQX。
+代码中名为 `EmqxBrokerConfig` / `kEmqxBrokerConfig` / `config.emqxBroker` 的类型与
+字段表达的就是这一边界。`APP_MQTT_HOST` 和配网页的 `brokerHost` 可以是 EMQX 的
+可配置域名（裸主机名）或局域网 IPv4；**默认值为空**，仓库不包含真实 Wi-Fi/MQTT
+密码、固定局域网地址或公共 broker。当前只支持明文 MQTT TCP（常见为 1883），
+不支持 `mqtts://`、TLS/8883、WebSocket 或 HTTP。
+
+**配网入口（真实 ESP32 路径）**：首次启动若没有有效 NVS 网络记录且编译期默认值
+也不可用，设备**不会停住或卡死**，而是打开无密码的临时 SoftAP 和内置 WebServer
+配网门户（`Esp32WifiProvisioning`，使用 Arduino-ESP32 自带的 `WebServer`、
+`DNSServer`，未新增第三方依赖）。用手机或电脑连接该 AP，在浏览器中填写 Wi-Fi、
+EMQX broker、deviceId、SNTP，保存后写入 NVS、回读校验并重启。正常运行时可在
+115200 串口输入 `provision` 重新打开配网，`clear` 清除 NVS 网络记录；也支持
+`help`、`status`、`reboot`。详见下文“配置与本地配网”。
+
+**验证边界（请先读）**：本轮在 Windows 本机只完成了 `pio test -e host`（66/66）
+与 `pio run -e esp32dev` 交叉编译。**没有**烧录、串口真机启动、连接真实 EMQX、
+手机浏览器操作配网门户、真实 Wi-Fi 关联/DHCP、SNTP 校时、MQTT 握手/PUBACK、LWT
+或 GPIO 电压测量；也**未实测** I²C 传感器、LD2410C 或 NVS 掉电恢复。详细数字和
+未验证项见下。
+
+模块概览：`src/main.cpp` 仍是 19 行，`setup()` / `loop()` 仅调用 `app::App::instance()`
+的 `begin()` / `loop()`。共享纯逻辑在 `lib/app_core`；ESP32 硬件适配在 `src/app/`。
+host Unity 用例共 66 个：Phase 2 15、Phase 3 15、Phase 4 15、Phase 7 新增 21。
 
 ## 目录
 
@@ -24,28 +47,31 @@ LWT、GPIO 电压，也**未实测**任何 I²C 传感器读数、I²C 地址扫
 | --- | --- |
 | `platformio.ini` | 固定 pioarduino `55.03.313`（Arduino-ESP32 `3.3.13`）；`esp32dev` 与 `host` 两个 env |
 | `src/main.cpp` | 最小入口（19 行）：`setup()` / `loop()` 仅调用 `app::App::instance().begin()` / `loop()` |
-| `include/app/App.h`、`src/app/App.cpp` | 顶层 `App` 单例：启动顺序、`Topics` / `CommandHandler` / `AutomationController` 编排、上线握手、心跳、入站命令/配置/自动化快照派发、本地规则评估、遥测与事件调度、重连退避 |
-| `include/app/AppConfig.h`、`src/app/AppConfig.cpp` | **集中配置入口**：风扇/蜂鸣器引脚、Phase 3 I²C/存在检测引脚与地址、Wi-Fi/SNTP、broker host/port、设备 ID、心跳与 MQTT 调优的类型化常量；运行前校验 |
-| `include/app/WifiTime.h`、`src/app/WifiTime.cpp` | Wi-Fi STA 连接、掉线重连与 15 s 踢线，SNTP 请求与校时门禁 |
-| `include/app/MqttTransport.h`、`src/app/MqttTransport.cpp` | wolfMQTT 2.2.0 传输：MQTT 5 CONNECT（含属性/LWT）、QoS1 发布/订阅、收包分片重组与队列、入站 liveness 时间戳 |
-| `include/app/FanControl.h`、`src/app/FanControl.cpp` | 上电安全输出：GPIO26 风扇（仅 `begin()` / `setPower()`）和 GPIO25 蜂鸣器（只拉低，无控制 API）；不碰 GPIO12 |
-| `include/app/SensorHub.h`、`src/app/SensorHub.cpp` | ESP32 传感器适配层：共享 I²C 初始化/扫描、AHT20/BMP280/BH1750 寄存器时序与状态机、LD2410C OUT（仅 GPIO27 布尔输入）；失败只失效对应 metric |
-| `include/app/ConfigStore.h`、`src/app/ConfigStore.cpp` | Arduino `Preferences` NVS：仅保存 appliedVersion + 两个间隔，带 magic/layout/CRC32 与回读校验；损坏或缺失回退默认值 |
-| `include/app/AutomationStore.h`、`src/app/AutomationStore.cpp` | Arduino `Preferences` NVS：持久化已应用 automation 原始快照与 automationVersion（独立键，带 magic/layout/载荷+头部 CRC32），重启后重新严格校验并按当前能力恢复 |
-| `lib/app_core/src/app/Protocol.{hpp,cpp}` | 主题/ID 规则、可用 host 编译的 JSON envelope 构造器、完整默认状态 |
-| `lib/app_core/src/app/CommandHandler.{hpp,cpp}` | 纯逻辑命令校验、去重/重放、ACK→执行→结果/状态批次生成 |
-| `lib/app_core/src/app/Telemetry.{hpp,cpp}` | host 可测的 5 metric 快照/范围校验、`telemetry`、`sensor_fault`、`config_applied` 构造器 |
-| `lib/app_core/src/app/SensorMath.{hpp,cpp}` | AHT20 CRC-8/帧解码、BMP280 calibration/压力 Bosch 补偿、BH1750 转换等转换纯函数 |
-| `lib/app_core/src/app/ConfigController.{hpp,cpp}` | 严格解析 config、版本门禁（仅严格更大版本应用）、校验/持久化失败语义与 `ConfigDecision` |
-| `lib/app_core/src/app/TelemetryRuntime.{hpp,cpp}` | wrap-safe 遥测调度（无补发）与每 metric 30 s `sensor_fault` 限流 |
-| `lib/app_core/src/app/Automation.{hpp,cpp}` | host 可测 DEVICE 自动化引擎：严格快照解析、能力/动作白名单、版本门禁、优先级排序、迟滞边沿、冷却、规则运行态、`DeviceActionExecutor`（仅 fan 执行器接入）及两个 automation event 构造器 |
+| `include/app/App.h`、`src/app/App.cpp` | 顶层单例：安全上电、启动选择（NVS/编译默认/配网门户）、通过接口驱动 Wi-Fi/时钟/存储/MQTT；流程编排、配网模式、串口命令、遥测和自动化调度、重连退避 |
+| `include/app/AppConfig.h`、`src/app/AppConfig.cpp` | 集中、类型化的**编译期默认值**与校验：引脚、Wi-Fi/SNTP、`EmqxBrokerConfig`、设备 ID、MQTT 调优。默认无凭据、无 broker 地址 |
+| `include/app/Esp32Clock.h`、`src/app/Esp32Clock.cpp` | `IClock` 的 ESP32 实现：`millis()`、实时/运行时钟、硬件随机数 |
+| `include/app/Esp32NvsStore.h`、`src/app/Esp32NvsStore.cpp` | `INvsStore` 的 ESP32 实现：包装 Arduino `Preferences` 字节块读写 |
+| `include/app/Esp32WifiProvisioning.h`、`src/app/Esp32WifiProvisioning.cpp` | `IWifiProvisioning` 的 ESP32 实现：临时 SoftAP + DNS + WebServer 门户（GET `/`、POST `/save`、POST `/clear`） |
+| `include/app/WifiTime.h`、`src/app/WifiTime.cpp` | 实现 `IWifiLink`：Wi-Fi STA 连接、掉线重连踢线与 SNTP 校时门禁 |
+| `include/app/MqttTransport.h`、`src/app/MqttTransport.cpp` | 实现 `IMqttTransport`：wolfMQTT 2.2.0 的 MQTT 5 CONNECT/LWT、QoS1、收包重组；使用 `EmqxBrokerConfig` |
+| `include/app/FanControl.h`、`src/app/FanControl.cpp` | 上电安全输出：GPIO26 风扇（仅 `begin()`/`setPower()`）与 GPIO25 蜂鸣器（只拉低）；不碰 GPIO12 |
+| `include/app/SensorHub.h`、`src/app/SensorHub.cpp` | ESP32 传感器适配层：共享 I²C、AHT20/BMP280/BH1750、LD2410C OUT（仅 GPIO27 布尔输入） |
+| `include/app/ConfigStore.h`、`src/app/ConfigStore.cpp` | Arduino `Preferences`：运行配置 `appliedVersion` + 两个间隔，magic/layout/CRC32、回读校验；不使用配网键 |
+| `include/app/AutomationStore.h`、`src/app/AutomationStore.cpp` | Arduino `Preferences`：automation 原始快照/版本，独立键与 CRC；不使用配网键 |
+| `lib/app_core/src/app/IClock.h`、`INvsStore.h`、`IWifiLink.h`、`IMqttTransport.h`、`IWifiProvisioning.h` | “类似 Java interface”的纯声明：应用层依赖的抽象端口，各有真实 ESP32 实现与 host fake |
+| `lib/app_core/src/app/ProvisioningConfig.{hpp,cpp}` | 配网设置解析/严格校验与版本化 NVS 记录编解码（双 CRC32、字段顺序、长度上限） |
+| `lib/app_core/src/app/ProvisioningStore.hpp`、`ProvisioningStore.cpp` | NVS 配网存储：staging→擦除旧记录→写新记录→回读校验/失败回退；`resolveStartupNetwork()` 启动选择 |
+| `lib/app_core/src/app/ProvisioningSession.hpp`、`ProvisioningSession.cpp` | 门户与 App 共用的 host 可测编排：表单→校验→保存/清除→延迟重启调度 |
+| `lib/app_core/src/app/ReconnectScheduler.hpp`、`ReconnectScheduler.cpp` | wrap-safe 重连退避（1 s 起翻倍、60 s 上限、0–25% 抖动、链路事件重置） |
+| `lib/app_core/src/app/Protocol.{hpp,cpp}`、`CommandHandler`、`Telemetry`、`SensorMath`、`ConfigController`、`TelemetryRuntime`、`Automation` | Phase 2–4 原有共享逻辑，保持协议形状与语义；host 可编译 |
 | `lib/wolfMQTT/` | 随仓库携带的 wolfMQTT `2.2.0` 源（GPL-3.0-or-later），启用 `WOLFMQTT_V5` |
-| `include/secrets.example.h` | 不入库的凭据示例（复制为 `include/secrets.h`）：Wi-Fi/SNTP/MQTT 用户名密码/设备 ID，无真实密钥；broker host/port、传感器引脚/地址在 `include/app/AppConfig.h` |
-| `test/test_phase3/test_main.cpp` | Phase 3 新增 15 个 Unity host 用例：转换/补偿、invalid 读数、payload schema 形状、调度/限流、config 版本语义 |
-| `test/test_phase4/test_main.cpp` | Phase 4 新增 15 个 Unity host 用例：快照校验/版本语义/操作符迟滞/冷却/排序/部分失败/模式重建/离线本地评估/事件形状等 |
-| `scripts/load_build_config.py` | 从环境变量注入 `APP_*` 字符串及 `APP_MQTT_PORT` / `APP_HEARTBEAT_INTERVAL_MS` 整数；为 PlatformIO LDF 补 Arduino-ESP32 Network include 路径 |
-| `scripts/validate_outputs.py` | 用 `jsonschema` 校验 `.pio/schema-validation/*.jsonl` 中所有测试生成的载荷（也可显式传文件） |
-| `test/test_protocol/test_main.cpp` | Phase 2 Unity host 单元测试（15 个，不依赖 Arduino/ESP32；保持全部通过） |
+| `include/secrets.example.h` | 可选的编译期预置示例，复制为被忽略的 `include/secrets.h`；无真实密钥。**日常配网不编辑此文件** |
+| `test/test_protocol/test_main.cpp` | Phase 2 Unity host 用例 15 个 |
+| `test/test_phase3/test_main.cpp` | Phase 3 Unity host 用例 15 个 |
+| `test/test_phase4/test_main.cpp` | Phase 4 Unity host 用例 15 个 |
+| `test/test_phase7/test_main.cpp` | 本轮 Phase 7 新增 21 个 host 用例：表单解析/校验、NVS 记录完整性、存储失败注入与回退、启动选择、非阻塞会话/重启、重连、接口可替换性 |
+| `scripts/load_build_config.py` | 可选：从 `APP_*` 环境变量注入编译宏，并补 Arduino-ESP32 Networking include 路径；不设置 env 不会失败 |
+| `scripts/validate_outputs.py` | 用 `jsonschema` 校验 `.pio/schema-validation/*.jsonl` 中的样例载荷 |
 | `.gitignore` | 忽略 `.pio/`、`include/secrets.h`、`*.log` 等生成物 |
 
 ## 构建、测试与烧录
@@ -55,153 +81,181 @@ LWT、GPIO 电压，也**未实测**任何 I²C 传感器读数、I²C 地址扫
 
 ```powershell
 cd E:\Demo\school_demo\graduation_thesis\hardware_code
+$pio = 'E:\DevTools\platformIO\Home\penv\Scripts\pio.exe'
 
-# 1) 实际固件编译（下面数字来自本机这次真实执行）
-pio run -e esp32dev
+# 1) 实际固件编译（默认配置没有任何真实凭据）
+& $pio run -e esp32dev
 
-# 2) host 侧协议/命令状态机单测
-pio test -e host
+# 2) 全部 host 单元测试（4 个 suite）
+& $pio test -e host
 
-# 3) 将上一步生成的载荷逐条对照项目 JSON Schema
+# 可选：只跑本轮配网/接口测试
+& $pio test -e host -f test_phase7
+
+# 3) 校验 Phase 2–4 已生成的载荷样例（协议 builder 未改）
 python scripts/validate_outputs.py
 
-# 可选：仅在上板时执行；本次没有执行
-# pio run -e esp32dev -t upload
-# pio device monitor -b 115200
+# 可选：仅在上板时执行；本轮没有执行
+# & $pio run -e esp32dev -t upload
+# & $pio device monitor -b 115200
 ```
 
 `pio run -e esp32dev` 使用 `extra_scripts = pre:scripts/load_build_config.py`。
-该脚本从环境变量（`APP_WIFI_SSID` 等，见下）生成编译宏，并把 Arduino-ESP32 3.x
-自带的 `libraries/Network/src` 加入 include 路径，以解决 `WiFiGeneric.h` 引用
-`Network.h` 但 `Networking` 库不在 WiFi 编译依赖图中的问题。
+该脚本只在环境变量存在时注入 `APP_*` 编译宏，并把 Arduino-ESP32 3.x 的
+`libraries/Network/src` 加入 include 路径。**不设置任何环境变量也能编译**；这样
+的默认二进制没有 Wi-Fi SSID 和 broker 地址，首次启动会按设计进入本地配网门户。
+上板调试请打开 115200 串口查看实际 AP 名、门户 URL 和 `[config]`/`[mqtt]` 日志。
 
-### 本地验收记录（2026-12-22，Windows，Phase 4，仅编译与 host 测试）
+### 本地验收记录（2026-12-23，Windows，本轮，仅编译与 host 测试）
 
 | 命令 | 结果 | 证据 |
 | --- | --- | --- |
-| `pio run -e esp32dev` | **SUCCESS**，退出码 0，耗时 28.28 s；无 warning/error | `.pio/phase4-esp32-build.log`（已复制为 `.pio/build-log.txt`）；固件 `.pio/build/esp32dev/firmware.bin` |
-| `pio test -e host` | **PASSED**：45/45 用例通过（`test_protocol` 15 个 2.622 s，`test_phase3` 15 个 2.646 s，`test_phase4` 15 个 4.271 s；总计 9.540 s） | `.pio/phase4-host-test.log`（已复制为 `.pio/host-test-log.txt`） |
-| `python scripts/validate_outputs.py` | **OK**：26 条生成载荷通过 7 个协议 schema 校验（automation=1, availability=2, command_ack=6, command_result=4, event=9, state=2, telemetry=2） | `.pio/phase4-schema-validation.log`（已复制为 `.pio/validate-outputs-log.txt`） |
+| `pio test -e host` | **PASSED**（最终复跑）：66/66 用例通过；`test_protocol` 15（3.86 s）、`test_phase3` 15（4.00 s）、`test_phase4` 15（3.78 s）、`test_phase7` 21（3.83 s），总计 15.465 s | `.pio/phase7-host-test-final.log` |
+| `pio run -e esp32dev` | **SUCCESS**（最终增量重建），退出码 0，耗时 29.40 s；此前全量构建 44.61 s，构建日志未发现 warning/error | `.pio/phase7-esp32-build-final.log`；`.pio/build/esp32dev/firmware.bin` |
 
-固件尺寸与内存（PlatformIO 构建输出）：
+固件尺寸与内存（最终一次 `pio run -e esp32dev` 的 PlatformIO 输出）：
 
-- RAM：20.9%（68,436 / 327,680 bytes）；Flash：83.9%（1,099,186 / 1,310,720 bytes）。
-- `firmware.bin`：1,115,264 bytes；`firmware.factory.bin`（合并镜像）：1,180,800 bytes。
-- 实际使用的平台/工具链：pioarduino `esp32dev @ 55.3.313`，
-  `framework-arduinoespressif32 @ 3.3.13`，`framework-arduinoespressif32-libs @ 5.5.0`，
-  `toolchain-xtensa-esp-elf @ 14.4.0+20261030`，`tool-esptoolpy @ 5.6.0`，
+- RAM：**15.9%**（**52,196** / 327,680 bytes）；Flash：**88.6%**（**1,161,154** /
+  1,310,720 bytes）。
+- `firmware.bin`：1,182,944 bytes；`firmware.factory.bin`（合并镜像）：1,248,480 bytes。
+- 实际使用的平台/工具链仍为 pioarduino `esp32dev @ 55.3.313`、
+  `framework-arduinoespressif32 @ 3.3.13`、`framework-arduinoespressif32-libs @ 5.5.0`、
+  `toolchain-xtensa-esp-elf @ 14.4.0+20261030`、`tool-esptoolpy @ 5.6.0`、
   `ArduinoJson @ 7.4.3`。
 
-**本轮 Phase 4 未重新执行环境变量覆盖构建**（Phase 2 的覆盖验证记录见 git 历史）；
-本轮只验证了默认配置的 `pio run -e esp32dev` 与 `pio test -e host`。本轮没有改动
-`APP_*` 注入脚本，新增的 automation/NVS 路径没有用环境变量覆盖配置编译过。
-最终构建产物是默认配置（`APP_WIFI_SSID=""`），不含任何测试凭据。
+本轮只验证了**默认配置**的编译与 host 测试：`APP_WIFI_SSID=""`、`APP_MQTT_HOST=""`，
+没有执行 `upload`，没有重新执行 `APP_*` 环境变量覆盖构建，也没有验证真实网络。
+`.pio/` 是生成物且被 git 忽略，上述日志是本机工作区证据，不是 CI 记录。
+host 测试（包括 `test_phase7`）只链接 `lib/app_core` 并用 fake 时钟/存储/门户/传输，
+**不编译或运行 `src/main.cpp`、`src/app/*.cpp` 适配层**；适配层只通过了 ESP32 交叉编译。
+`validate_outputs.py` 校验的是既有 C++ builder 生成的 JSON 样例，不是 ESP32 二进制；
+本轮未改变线上协议或样例生成器。
 
-> **关于 Flash 数字变化**：Phase 3 默认构建为 Flash 1,070,222 B（81.7%）/
-> RAM 68,428 B（20.9%）。Phase 4 默认构建为 1,099,186 B（83.9%）/ 68,436 B，
-> 即 +28,964 B Flash、+8 B RAM；增长来自 automation 严格解析/规则引擎及
-> `Preferences` 快照存储代码。仍低于 `esp32dev` 默认分区上限，但只经过交叉编译，
-> 未做真机验证。
+## 配置与本地配网（凭据不入库）
 
-`.pio/` 是生成物且被 git 忽略；上述日志是工作区本机证据，不是可复现的 CI 记录。
-规范化日志（本轮由同名 `phase4-*` 日志复制）为 `.pio/build-log.txt`、
-`.pio/host-test-log.txt`、`.pio/validate-outputs-log.txt`。测试生成的实际 payload 在
-`.pio/schema-validation/messages.jsonl`、`phase3.jsonl`（2 条 telemetry、2 条
-config_applied、1 条 sensor_fault）与 `phase4.jsonl`（1 条 automation、2 条
-automation_applied、2 条 automation_executed）。
+### 三步走：上电 → 手机/电脑配网 → 保存重启
 
-Phase 2 的 15 个用例继续全部通过：主题与 UUID/messageId 规则、完整默认状态、
-availability/LWT 与上线快照、ACK/result/event 形状、合法/过期/参数错误/不支持命令、
-ACK→执行→result→完整 state 次序、重复 `messageId` 缓存重放且不二次执行、成功后同
-`commandId` 新 `messageId` 重放、拒绝不改状态、GPIO 写失败保持状态并回
-`COMMAND_EXECUTION_FAILED`、ACK 未发出时 `abortPending` 允许重试、32 条缓存上限。
+1. **第一次启动**：若 NVS 没有有效网络记录，且编译期默认值也不可用（仓库默认即
+   如此），固件在 `App::begin()` 中先完成风扇/蜂鸣器上电 LOW 安全输出，然后进入
+   **非阻塞配网模式**。它开启一个临时、**开放（无 WPA 密码）**的 SoftAP，SSID 为
+   `SmartHomeHub-Setup-` + ESP32 eFuse MAC 末 6 位大写十六进制；准确名字以 115200
+   串口的 `[provision] SoftAP SSID=...` 为准。此时不启动 Wi-Fi STA、SNTP 或 MQTT，
+   主循环持续处理门户请求（门户启动失败每 3 s 重试，不阻塞）、串口和看门狗。
+2. **连接并打开门户**：手机或电脑连接该临时 AP（手机提示“无互联网”时选择保持
+   连接），浏览器通常会自动弹出 captive portal；若不自动弹出，打开串口打印的
+   `http://<设备AP地址>/`（ESP32 默认通常是 `http://192.168.4.1/`）。固件内置
+   WebServer 在 80 端口提供页面，DNSServer 将查询导向配网地址；没有额外安装依赖。
+3. **填写并保存**：表单字段如下。点击“保存并重启”会 `POST /save`；解析、校验、
+   写入并回读验证 NVS 成功后才在约 1.5 s 后重启；失败页面返回 400，旧 NVS 记录
+   不变，不会把非法值写入。1.5 s 待重启窗口内配置被锁定，不再接受保存/清除。
+   重启后，设备以保存的凭据连接 Wi-Fi STA，待 SNTP 校时成功后连接所填的 **EMQX
+   MQTT broker**（不是 Spring 后端），沿用 Phase 2–4 的协议流程。
 
-Phase 3 新增 15 个用例：AHT20 CRC-8/状态/换算与错误帧；BMP280 calibration 解析、
-原始帧拆分、Bosch 压力补偿与退化系数保护（不输出内部温度）；BH1750 换算；
-`telemetry` 五 metric 结构、valid=false 时无 value 且保留 unit、NaN/越界回落为
-invalid；`sensor_fault` 码/消息规范化与限流；`config_applied` 成功/失败形状及顶层
-`correlationId`；`telemetry/environment` 主题且非 retained；严格版本语义（仅更大版本
-应用、同级/旧级 success=true 且不改配置、越界/类型/多余字段失败为
-`CONFIG_APPLY_FAILED` 并保留旧值、NVS 写失败不提交、应用失败恢复版本号回退）；
-遥测调度不补发、wrap-safe；限流窗口、读操作无副作用、reset。
+| 门户字段（POST form key） | 规则（门户与编译期默认共用同一套校验） |
+| --- | --- |
+| `wifiSsid`（必填） | 1–32 字节，可打印，区分大小写 |
+| `wifiPassword`（可空） | 留空=开放 Wi-Fi；否则 8–63 个可打印 ASCII 或 64 位十六进制。不回显、不记录 |
+| `brokerHost`（必填） | **EMQX MQTT broker** 的裸主机名或 IPv4，最长 253；不带 `mqtt://`、端口、路径、空白或 `@ ? # /`；可以为 LAN 地址或可配置域名。提示占位 `broker.emqx.io` 只是占位，**不是默认连接值** |
+| `brokerPort`（必填） | 十进制 1–65535；表单默认 `1883`。必须是 EMQX 的**明文** MQTT 监听端口（本固件无 TLS） |
+| `brokerUsername` / `brokerPassword`（可空） | 各自最长 128；EMQX 侧配置的 MQTT 凭据，允许匿名时留空（仅开发）。不是 Spring 登录凭据；不回显/不记录 |
+| `deviceId`（必填） | 3–32 位小写字母/数字/连字符，字母数字开头；默认占位 `esp32-main`。须与后端登记一致，用于 `smarthome/v1/devices/<id>` 主题及 `device-<id>` clientId |
+| `sntpServer`（默认 `pool.ntp.org`） | 非空裸主机名或地址，最长 253；用于 SNTP 校时门禁 |
 
-Phase 4 新增 15 个用例（`test/test_phase4/test_main.cpp`）：快照解析全部六种动作及
-`priority ASC, ruleId ASC` 排序；字段/动作/迟滞/规则数（>16）/重复 ruleId/能力限制
-拒绝；更高版本持久化并重置后立即用缓存评估、同级/旧级幂等；校验或持久化失败保留
-旧快照与运行态；不可关联的损坏信封忽略；gt/gte/lt/lte 边界与迟滞、eq/ne、presence；
-invalid/缺失 metric 不改运行态；cooldown 抑制边沿动作与事件但不阻止 active 改变、
-不补发、action 失败也消耗冷却、缺失 onFalse 不消耗冷却；priority/ruleId 顺序与
-后写覆盖、部分失败继续余下动作；mode 及立即评估、新快照在 manual 下只接收不评估、
-manual→automatic 重建并评估最新缓存、同模式不重置；真实 fan 执行器与失败语义；
-`automation_applied`/`automation_executed` 的 correlationId、severity、error 形状。
+应用层把请求体交给与 host 测试共用的 `ProvisioningSession` / `parseProvisioningForm`：
+精确支持上述 8 个 `application/x-www-form-urlencoded` 键；未知、重复、空/畸形字段、
+末尾多余 `&`、超 4096 字节的请求体都被拒绝，且只有完整校验成功后才替换输出。
+门户 HTML 使用 `<input type="password">` 且不回填任何凭据；结果页只显示固定文案和
+“字段+规则”的错误，不回显值。固件不把表单体、Wi-Fi 密码或 MQTT 密码写入串口日志。
 
-host 测试仅链接 `lib/app_core`，不编译 `src/main.cpp` 或 `src/app/` 适配层，
-因此 **不验证** 真实网络/SDK transport、ESP32 Wire/Preferences 适配层行为。
+### 重新配网、清除与串口命令
 
-`validate_outputs.py` 校验的是 C++ builder 生成的 JSON 样例（availability、
-command_ack、command_result、event、state、telemetry、automation 七类，共 26 条：
-Phase 2/3 的 21 条 + Phase 4 新增 5 条），不是 ESP32 二进制本身。运行后生成的
-JSONL 不依赖 ESP32 真机。
+串口（115200，8N1）在正常模式和配网模式都非阻塞读取，每次一行（≤96 字节；超长
+丢弃，`\r` 忽略；命令去首尾空白并转小写）：
 
-## 配置（凭据不入库）
+| 串口命令 | 行为 |
+| --- | --- |
+| `help` | 列出 `help`、`status`、`provision`、`clear`、`reboot` |
+| `status` | 配网模式显示门户状态/AP/URL/最后错误；正常模式显示 online、deviceId、`EMQX broker=host:port`、Wi-Fi/broker 凭据是否已配置和 `credentials=hidden`，不打印任何密钥 |
+| `provision` | 正常模式下关闭 STA/MQTT 会话并进入配网模式，打开 SoftAP 门户（已打开时仅打印现有 AP/URL）；用于重配 Wi-Fi 或 broker |
+| `clear` | 正常模式：删除 NVS 网络记录并回读确认后进入配网模式；若删除校验失败则报告失败、配置不变。配网模式下：交给门户同一个清除流程，成功后约 1.5 s 重启；重启后若没有有效编译期默认值则再次进入配网，若编译期默认值有效则使用它。待重启锁定期不可重复清除 |
+| `reboot` | 刷新串口并重启 |
 
-### 改哪里
+门户页面另有“清除已保存的配置”按钮 → `POST /clear`（带浏览器确认框）。清除只
+删除配网键 `net_cfg` 和生产暂存键 `net_cfg_new`，不触碰 Phase 4 的运行配置
+`runtime_cfg`、`automation_cfg`。无有效 NVS 且无有效编译期默认时，任何重启都会
+再次进入配网模式。**安全边界**：临时 AP 是开放热点，门户是本地明文 HTTP；仅在
+近距离、可信环境、短时间内使用，保存后设备自动重启关闭 AP；不适用于公共 Wi-Fi。
+NVS 中的凭据是明文存储（未启用 Flash/NVS 加密），依赖设备物理访问控制；写读校验
+与回退只保证持久化一致性，不提供加密。
 
-| 要改什么 | 位置 | 说明 |
-| --- | --- | --- |
-| **本地 LAN 测试的 broker host / port** | `include/app/AppConfig.h` 的 `APP_MQTT_HOST` / `APP_MQTT_PORT` | `APP_MQTT_HOST` 默认 `"192.168.1.10"` 只是占位。DHCP 改了 broker 主机地址后，只改这一行并重新编译烧录。`APP_MQTT_HOST` 写裸主机名或 IPv4，不能带 `mqtt://`、端口或路径（校验会拒绝空白及 `@ ? # :`、斜杠）。 |
-| **未来公网 IP** | 同上 | 计划公网 IP：**43.108.33.215**。示例：`#define APP_MQTT_HOST "43.108.33.215"`，并按公网/端口转发设置 `APP_MQTT_PORT`（默认 1883）。默认值保持本地占位地址，方便未上公网时本地编译。 |
-| Wi-Fi SSID/密码、SNTP 服务器、MQTT 用户名/密码、设备 ID | `include/secrets.h`（不入库）或构建环境 `APP_*` | 见下。 |
-| 引脚、心跳默认值、MQTT 超时/重连调优 | `include/app/AppConfig.h` 的 `kAppConfig` 常量与 `kMqttTuning` | `APP_FAN_GPIO=26`、`APP_BUZZER_GPIO=25`（`static_assert` 固定为已验证引脚且禁止 GPIO12）、`APP_HEARTBEAT_INTERVAL_MS=30000`。它是未加载 NVS 配置时的编译期默认心跳；运行时被 broker 下发并持久化的 `heartbeatIntervalMs` 覆盖。 |
-| **运行时配置**（`telemetryIntervalMs`、`heartbeatIntervalMs`） | MQTT retained `config` 消息（由后端下发） | 设备已订阅 `smarthome/v1/devices/<id>/config`。合法新版本经 `ConfigController` 校验后写 NVS 并应用，回 `config_applied`。范围：telemetry 2000–3600000 ms、heartbeat 5000–600000 ms；详见下文“Phase 3：配置、NVS 与遥测”。 |
-| **Phase 3 传感器引脚/I²C 地址/OUT 极性** | `include/app/AppConfig.h` 的 `kSensorConfig`（`SensorConfig` 类型） | 默认共享 I²C：`i2cSdaGpio=21`、`i2cSclGpio=22`、`i2cClockHz=100000`；AHT20 地址 `0x38`、BH1750 `0x23`、BMP280 `0x00` 表示启动时探测 `0x76`→`0x77`（芯片 ID `0x58`）；`presenceGpio=27`；`presenceActiveHigh=true` **是未经真机确认的假设**，上板后如模块 OUT 空闲高、检测时拉低则改为 `false`。这些引脚/地址由 `static_assert` 固定为文档规定值（SDA21/SCL22/OUT27，禁止 GPIO12/16/17）。 |
+### NVS 保存/加载/回退细节
 
-配置优先级（高→低）：环境变量 `APP_*` → `include/secrets.h` → `AppConfig.h` 默认值。
+- 最新有效网络记录保存于 `Preferences` 命名空间 `smartenv` 的 key `net_cfg`；
+  写入时先写 `net_cfg_new` 并回读比对，再擦除旧的 `net_cfg` 并确认不存在，随后写
+  新的 `net_cfg`、回读逐字节比对，最后删除 staging。若擦除后写入/回读失败，则
+  回滚恢复旧记录（无可恢复记录时删除 live key）。若存储持续故障导致回滚写入/删除
+  也失败，函数仍返回失败且 App 不采用新配置，但无法保证下一次启动看到的残留状态；
+  fake 故障注入覆盖的是回滚成功路径，未验证真实掉电/介质损坏下的恢复能力。
+  `clear()` 删除两个键并验证两者均不存在，幂等；失败不会报告成功。
+- 记录是固定 36 字节小端头 + 7 个长度前缀字节字段（顺序为 `wifiSsid`、
+  `wifiPassword`、`brokerHost`、`brokerUsername`、`brokerPassword`、`deviceId`、
+  `sntpServer`），最大 926 字节；头部带 magic `0x53455037`、layout 1、头自身
+  CRC32 与载荷 CRC32。加载时逐项核对长度、CRC、截断/尾随字节并重新跑完整字段
+  校验；无效负载不会部分采用，缺失/损坏/IO 错误不会破坏调用者的输出。
+- 启动选择 `resolveStartupNetwork()`：**有效 NVS 记录优先**；否则尝试编译期默认值，
+  仅当整体校验通过才使用（日志标 `compiled defaults`）；两者都不可用时进入配网，
+  日志仅报告出错字段规则，不回显值。损坏的 NVS 不会被直接信任，也不会让主循环停住。
+- `ProvisioningSession::poll()` 在门户未运行时立即返回；会话延迟重启用 `IClock`
+  的 wrap-safe 差值，host 测试覆盖毫秒计数回绕。`App::serviceProvisioningLoop()`
+  每轮仅 poll 一次或有界地检查重试时刻，并 `delay(2/5 ms)` 让出 CPU。
 
-### 方式一：本地 secrets.h（推荐）
+### 编译期默认值（可选，仅预置安装/开发）
 
-复制示例为被 `.gitignore` 忽略的本地头文件，再填入真实值：
+日常使用无需改代码或创建 secrets；直接烧录默认固件，通过门户配置。若要在没有 NVS
+记录时直接使用预置配置（例如镜像烧录前预置测试 broker），可用以下编译期入口。
+优先级（高→低）：
+
+```text
+运行时有效 NVS 配网记录  >  编译期默认值（环境变量 APP_* > include/secrets.h > AppConfig.h 默认值）  >  本地配网门户
+```
+
+`APP_MQTT_HOST`、`APP_MQTT_PORT`、`APP_MQTT_USERNAME`、`APP_MQTT_PASSWORD`、
+`APP_DEVICE_ID`、`APP_SNTP_SERVER` 的默认值分别是 `""`、`1883`、`""`、`""`、
+`"esp32-main"`、`"pool.ntp.org"`；`APP_WIFI_SSID`、`APP_WIFI_PASSWORD` 默认为空。
+`APP_FIRMWARE_VERSION` 当前为 `0.4.0-p4`。`include/app/AppConfig.h` 是唯一集中定义
+编译期默认值的地方；`APP_MQTT_HOST` 可为 EMQX 的局域网 IPv4 或可配置域名，只写
+裸主机名或 IPv4（`mqtt://`、`host:port`、路径和其余非法格式会被启动校验拒绝）。
+**不要填 Spring Boot 后端地址。** 不要把真实 Wi-Fi/MQTT 密码提交到仓库；仓库内
+只有 `include/secrets.example.h` 的占位文本。
+
+方式一（可选）：复制示例后编辑本地被忽略的头文件：
 
 ```powershell
 Copy-Item include\secrets.example.h include\secrets.h
-# 编辑 include\secrets.h，不要把 include\secrets.h 提交到 git
+# 编辑 include\secrets.h；不要把 include\secrets.h 提交。只修改自己本地需要的预置项。
+# 还必须填写有效的 APP_MQTT_HOST 等 Wi-Fi/broker 项，否则启动校验失败仍会进入配网。
 ```
 
-`include/secrets.h` 由 `include/app/AppConfig.h` 通过 `__has_include("secrets.h")`
-自动包含，里面只有凭据示例里的值；**broker host/port 不在此文件，去
-`include/app/AppConfig.h` 改**。
-
-### 方式二：环境变量（优先级最高，不会回写源码）
-
-在构建前设置（由 `scripts/load_build_config.py` 注入；不设置则使用头文件/默认值）：
+方式二（可选，优先级最高，不会回写源码）：在构建前设置需要的环境变量，未设置的项
+回落到 secrets.h/默认值：
 
 ```powershell
 $env:APP_WIFI_SSID = 'your-ssid'
 $env:APP_WIFI_PASSWORD = 'your-wifi-password'
-$env:APP_MQTT_HOST = '192.168.1.10'   # LAN；以后改公网可设 '43.108.33.215'
-$env:APP_MQTT_PORT = '1883'
+$env:APP_MQTT_HOST = 'your-emqx-host.example'   # EMQX broker 裸主机名或 IPv4，不是后端 HTTP
+$env:APP_MQTT_PORT = '1883'                     # EMQX 明文 MQTT 监听端口
 $env:APP_MQTT_USERNAME = 'device-esp32-main'
-$env:APP_MQTT_PASSWORD = 'your-mqtt-password'
-pio run -e esp32dev
+$env:APP_MQTT_PASSWORD = 'your-emqx-mqtt-password'
+& 'E:\DevTools\platformIO\Home\penv\Scripts\pio.exe' run -e esp32dev
 ```
 
-支持的字符串环境变量：`APP_WIFI_SSID`（必填非空）、`APP_WIFI_PASSWORD`、
-`APP_MQTT_HOST`（必填非空；默认 `192.168.1.10`；仅裸主机名或 IPv4，明文 TCP，无 TLS）、
-`APP_MQTT_USERNAME`、`APP_MQTT_PASSWORD`（匿名 broker 时两者留空）、
-`APP_DEVICE_ID`（默认 `esp32-main`；3–32 位小写字母/数字/连字符且以字母数字开头，
-需与后端登记一致）、`APP_SNTP_SERVER`（必填非空，默认 `pool.ntp.org`）、
-`APP_FIRMWARE_VERSION`（默认 `0.4.0-p4`）。
-
-整型环境变量：`APP_MQTT_PORT`（默认 1883，范围 1–65535）、
-`APP_HEARTBEAT_INTERVAL_MS`（默认 30000，范围 5000–600000）；脚本按十进制解析，
-越界时直接报构建错误。`APP_FAN_GPIO` / `APP_BUZZER_GPIO` 只在
-`include/app/AppConfig.h` 中定义，由 `static_assert` 固定为 26/25，不提供环境变量覆盖。
-旧版 `APP_MQTT_URI` 已移除，统一改为分别设置 `APP_MQTT_HOST` 与 `APP_MQTT_PORT`。
-
-`deviceId` 决定主题前缀 `smarthome/v1/devices/<deviceId>` 和 MQTT ClientId
-`device-<deviceId>`。若必填配置为空/非法，固件在 `App::begin()` 中打印配置错误并停在
-安全循环，不启动 Wi-Fi/MQTT，GPIO 保持 LOW。**`include/secrets.h` 和真实凭据不得入库；
-`secrets.example.h` 只有占位值。**
+`load_build_config.py` 接受的字符串键为 `APP_WIFI_SSID`、`APP_WIFI_PASSWORD`、
+`APP_MQTT_HOST`、`APP_MQTT_USERNAME`、`APP_MQTT_PASSWORD`、`APP_DEVICE_ID`、
+`APP_SNTP_SERVER`、`APP_FIRMWARE_VERSION`（脚本不验证字符串内容，启动时统一用配网
+相同规则校验）。整数键 `APP_MQTT_PORT`（1–65535）与 `APP_HEARTBEAT_INTERVAL_MS`
+（5000–600000）由脚本按十进制解析，越界/非整数会在构建时报错。字符串或编译期默认值
+不完整/非法时，固件只打印规则错误并进入非阻塞配网门户，**不会停在不动或连接未知
+broker**。本轮未测试任何真实凭据或 `APP_*` 覆盖构建。
 
 ## 引脚与上电安全
 
@@ -400,9 +454,56 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
   evaluation 产生动作则接着发 `automation_executed`（有新状态变化时再发 state）。
   没有真实 broker/真机时序验证。
 
+## Phase 7：本地配网、配置持久化与接口抽象（仅交叉编译与 host fake 验证）
+
+### 依赖方向与接口表
+
+`App` 不再直接持有 Arduino `WiFi`/`Preferences` 或有线传输实现来完成正常联网：构造时
+注入 `IClock&`、`INvsStore&`、`IWifiProvisioning&`，运行中只通过接口调用
+`IWifiLink`、`IMqttTransport`；`ProvisioningSession` 也只依赖同样的端口，因此解析、
+校验、保存、重启与退避调度可以在 host 上用确定性 fake 测试。`.h` 端口是真正含纯
+虚函数的抽象基类（有虚析构），不是把原类改名。ESP32 适配器用 `override` 实现，
+host 测试用 fake 实现。下表路径均相对 `hardware_code/`。
+
+| 抽象接口（`.h`） | 关键纯虚声明 / 职责 | ESP32 实现（适配器） | host fake / 可测编排 |
+| --- | --- | --- | --- |
+| `IClock` — `lib/app_core/src/app/IClock.h` | `millis()`、`epochMs()`、`uptimeMs()`、`randomUint32()`、`fillRandomBytes()`；单调计时、墙钟、随机源 | `Esp32Clock` — `include/app/Esp32Clock.h`、`src/app/Esp32Clock.cpp` | `FakeClock`（可控毫秒/epoch，并可注入随机数） |
+| `INvsStore` — `lib/app_core/src/app/INvsStore.h` | `read(key, vector<uint8_t>&)`→`NvsResult{kOk,kNotFound,kError}`；`write(key,data,length)`；`remove(key)`。只存字节块，记录格式由调用方负责 | `Esp32NvsStore` — `include/app/Esp32NvsStore.h`、`src/app/Esp32NvsStore.cpp`（`Preferences` 命名空间 `smartenv`） | `FakeNvsStore`（在内存中模拟键/值，并可注入读、写、擦除失败、回读损坏） |
+| `IWifiLink` — `lib/app_core/src/app/IWifiLink.h` | `begin(nowMs)`、`poll(nowMs)`→`WifiLinkEvents{connected,linkUp,linkLost,timeSynced}`、`noteHealthy(nowMs)` | `WifiTime` — `include/app/WifiTime.h`、`src/app/WifiTime.cpp`（STA、重连踢线、SNTP 门禁） | `FakeWifiLinkPort`（接口可替换性测试） |
+| `IMqttTransport` — `lib/app_core/src/app/IMqttTransport.h` | 嵌套 `Inbound{topic,payload}`、`PollResult{kTimeout,kMessage,kError}`；`connect(clientId,willTopic,willPayload)`、`close(graceful)`、`isInitialized()`、`isConnected()`、`publish(topic,payload,retain)`、`subscribe(filters)`、`poll(timeoutMs)`、`popInbound(Inbound&)` | `MqttTransport` — `include/app/MqttTransport.h`、`src/app/MqttTransport.cpp`（wolfMQTT MQTT 5.0；构造使用 `EmqxBrokerConfig`） | `FakeMqttPort`（接口可替换性测试）；原有命令/协议状态机测试不依赖网络 |
+| `IWifiProvisioning` — `lib/app_core/src/app/IWifiProvisioning.h` | `begin(apName, IProvisioningRequestHandler&)`、`poll()`、`end()`、`isRunning()`、`accessPointName()`、`portalUrl()`；`IProvisioningRequestHandler::onSave(formBody)`/`onClear()`→`ProvisioningResponse{ok,cleared,restartScheduled,message}` | `Esp32WifiProvisioning` — `include/app/Esp32WifiProvisioning.h`、`src/app/Esp32WifiProvisioning.cpp`（SoftAP+DNS+WebServer；无额外库依赖） | `FakeProvisioningPortal`、`FakeRequestHandler`；`ProvisioningSession`（`lib/app_core/src/app/ProvisioningSession.{hpp,cpp}`）实现 handler 并把表单交给 `ProvisioningStore` |
+
+依赖注入入口是 `App(IClock& clock, INvsStore& nvsStore, IWifiProvisioning&
+provisioningPortal)`（`include/app/App.h`）；`App::instance()` 在 ESP32 上组合三个
+具体适配器。注意 `App.cpp` 与适配器的实际行为只被交叉编译，host 测试不链接它们。
+
+### 本轮新增的 host 测试覆盖
+
+`test/test_phase7/test_main.cpp` 用 Unity 运行 21 个独立用例（`pio test -e host -f
+test_phase7` 单独运行同样通过）：
+
+- **表单与校验**：必填/可选/默认值、百分号解码与 `+`→空格、畸形转义/重复键/未知键
+  拒绝、最大长度、非法 host/端口/deviceId/密码/控制字符拒绝，错误文本不包含值。
+- **记录与存储**：最大长度字段 round-trip、头部/载荷 CRC 与截断/尾随拒绝；保存、
+  加载、清除与键隔离；缺失/损坏/IO 错误；staging 写或校验失败、擦除 live 失败、
+  live 写/回读失败、首次保存失败的旧记录保留/回滚与无残留 staging；clear 删除失败
+  检测。
+- **启动/会话边界**：有效 NVS 优先于编译期默认、无效 NVS 回退默认或进入配网；
+  `poll()` 不阻塞且重启仅在 1.5 s 到期后触发、计数回绕安全；门户启动失败不阻塞且
+  稍后重试；非法/无法持久化的保存与失败清除不排重启；待重启期间保存/清除锁定。
+- **重连与接口**：抖动范围/翻倍/60 s 上限、链路事件重置、wrap-safe；`IClock`、
+  `INvsStore`、`IWifiLink`、`IMqttTransport` 的 host fake 可编译并替换实现。
+
+未在 host 上执行的部分：`Esp32WifiProvisioning` 的 WebServer/DNSServer、真实 SoftAP
+关联、`Preferences` 实际写读/掉电恢复、`WifiTime`、`MqttTransport` 的网络行为。上述
+结论均来自 host fake 与交叉编译，**不能当作真机或真实 EMQX 集成验证**。
+
 ## 协议实现
 
 ### 连接、SNTP 与 MQTT 5.0
+
+本轮只替换了这些环节的配置来源与接口边界，**没有改变任何主题、JSON 信封、字段或
+QoS/retain 语义，也没有新增配网/配置线上消息类型**；配网完全在设备本地门户/串口完成。
 
 - 主题前缀：`smarthome/v1/devices/<deviceId>`；见 `Protocol.cpp`。
 - 订阅（每次连接成功后重新订阅，全部 QoS1）：`command`、`config`、`automation`。
@@ -420,13 +521,18 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
 只有 `state` 与 `availability` 被标为 retained；telemetry 与 event 不 retained；
 `config`/`automation` 仅订阅，配置回执发到 `event` 而不是 `config` 主题。
 
-- Wi-Fi STA：`WiFi.begin(APP_WIFI_SSID, APP_WIFI_PASSWORD)`，`setAutoReconnect(true)`，
-  链路断开时关闭 MQTT/传输并等待重连；另每 15 s 尝试 `WiFi.reconnect()`。
-- SNTP：Wi-Fi 获得连接后 `sntp_set_sync_status(RESET)` + `configTime(0, 0, APP_SNTP_SERVER)`。
+- Wi-Fi STA（`WifiTime : IWifiLink`）：`WiFi.begin(activeNetwork_.wifiSsid,
+  activeNetwork_.wifiPassword)`，`setAutoReconnect(true)`，链路断开时关闭
+  MQTT/传输并等待重连；另每 15 s 尝试 `WiFi.reconnect()`。凭据字符串来自已校验的
+  运行时 NVS 记录或编译期默认值，经 `App::applyNetworkConfig()` 稳定保存，不再是写死
+  的 `APP_WIFI_SSID` 宏。
+- SNTP（同一 `WifiTime`）：Wi-Fi 获得连接后 `sntp_set_sync_status(RESET)` +
+  `configTime(0, 0, <activeNetwork_.sntpServer>)`。
   只有 `sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED` **且**系统时间
   `time(nullptr) >= 946684800`（2000-01-01 UTC）才允许发起 MQTT CONNECT；链路重断会
   清除同步标志并重新等待。SNTP 未成功时永远不 publish availability online=true。
-- MQTT 5.0 由 `lib/wolfMQTT`（`WOLFMQTT_V5`）通过明文 TCP 实现（未使用 Arduino
+- MQTT 5.0 由 `lib/wolfMQTT`（`WOLFMQTT_V5`）连接 `activeNetwork_` 中的
+  **EMQX broker** `brokerHost:brokerPort`（`EmqxBrokerConfig`），通过明文 TCP 实现（未使用 Arduino
   `esp-mqtt`，该预编译库未开启 MQTT5）。每次连接尝试新建 `MqttClient`/TCP 连接，库
   的自动重连关闭，使用消息回调 + `MqttClient_WaitMessage(200 ms)` 轮询。
 - CONNECT 固定项：协议级别 **5**、`clean_session=1`（MQTT5 Clean Start=1）、
@@ -442,7 +548,8 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
   进入 online loop 后按当前 `heartbeatIntervalMs` 发 `heartbeat` event，按
   `telemetryIntervalMs` 采样并发布 `telemetry`（首个周期按上线时刻重新起算）。
   所有消息信封 `source="esp32"`。
-- 重连退避：初始 1 s，逐次翻倍到 60 s 上限，带 0–25% 的随机抖动；成功上线后重置为 1 s。
+- 重连退避（共享核心 `ReconnectScheduler`，由 `IClock` 提供时间/随机数）：初始 1 s，
+  逐次翻倍到 60 s 上限，带 0–25% 的随机抖动；成功上线/链路事件后重置为 1 s。
   除下文所说的缓存重放复用原出站消息外，每条新出站消息使用新 UUID `messageId`
   （`esp32-` + UUIDv4，符合 schema 的 `^[A-Za-z0-9._:-]{8,64}$`）。
 - 收包：库按 8192-byte RX buffer 回调可能分片，固件按 topic/total_len/buffer_pos 重组；
@@ -536,6 +643,18 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
 
 - **无真机证据**：没有 `pio run -t upload`、没有串口启动日志、没有示波器/万用表测量；
   上电毛刺、GPIO 驱动极性/带载、蜂鸣器实际静音均待上板确认。
+- **Phase 7 本地配网只有 host fake 与 ESP32 交叉编译证据**：没有在真实 ESP32 上
+  启动过 SoftAP/WebServer/DNSServer，没有用手机或电脑验证 captive portal 自动弹出、
+  重定向、表单提交、页面显示、1.5 s 后重启、门户启动失败时的 3 s 重试或退出配网后的
+  AP 关闭；没有验证真实 `Preferences` 对 `net_cfg`/`net_cfg_new` 的写读、擦除和掉电
+  后的回退行为。`test_phase7` 注入的是内存 fake 存储/时钟/门户，且 host 不链接
+  `App.cpp`/`Esp32*` 适配器；这些边界不能标为真机已验。
+- **配网安全边界**：配网模式中的 SoftAP 是**开放热点**，门户与表单提交走本地明文
+  HTTP；仅适合近距离、可信环境、配网后立即重启。NVS 中 Wi-Fi/MQTT 凭据是明文
+  （未启用 Flash/NVS 加密）；固件不记录密码/表单，但物理接触与调试接口隔离仍需
+  部署者负责。当前只支持 MQTT 用户名/密码与明文 TCP，不支持 TLS，无法连接仅开
+  8883/TLS 的 EMQX 监听器；本仓库不包含、不部署也不自动配置 EMQX，只实现客户端，
+  也不负责后端与 EMQX 之间的订阅/规则配置。
 - **Phase 3 传感器全部未上板**：未执行真实 I²C 扫描，AHT20 地址 0x38、BMP280 实际为
   0x76 还是 0x77、BH1750 是否应答 0x23 均未确认；AHT20 时序（上电/初始化等待、触发后
   90 ms 是否足够）、CRC/状态位、BMP280 calibration/ADC 读数、BH1750 量程、LD2410C OUT
@@ -571,8 +690,9 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
   验证。升级/替换该库需重新检查这些点并遵守 GPLv3。
 - **明文传输**：仅 `mqtt://` 明文 TCP，无 TLS；生产环境需要额外 TLS 方案后再使用。
 - **不持久化的其它状态**：除运行配置（`appliedVersion`/`telemetryIntervalMs`/
-  `heartbeatIntervalMs`）与已应用 automation 快照（`automation_cfg` + 其
-  `automationVersion`）写入 NVS 外，去重/命令缓存、`fanPower`、规则 active/冷却计时/
+  `heartbeatIntervalMs`）、已应用 automation 快照（`automation_cfg` + 其
+  `automationVersion`）以及本轮新增的本地网络配网记录（`net_cfg`，暂存键
+  `net_cfg_new`）写入 NVS 外，去重/命令缓存、`fanPower`、规则 active/冷却计时/
   上次触发时间、mode 与遥测只在 RAM；重启后默认 fan off、规则运行态清空、缓存清空，
   无法识别重启前的重复命令，也不恢复上次风扇状态。
 - **状态展示范围**：`ambient_light`、`buzzer`、`display` 只是默认占位值且没有对应
@@ -586,6 +706,17 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
   PlatformIO 缓存。所有验证均在本机 Windows 完成，其他 OS/工具链未测。
 
 ## 真机验收建议（尚未执行）
+
+Phase 7 配网还需上板验证：烧录默认固件并接 115200 串口，确认先拉低 GPIO26/25，
+日志说明无可用网络配置并开启 `SmartHomeHub-Setup-XXXXXX` 开放 AP、给出 URL；用手机
+或电脑实际连接，检查 captive portal 能否弹出/重定向并能用浏览器填表；提交合法
+Wi-Fi 与真实 EMQX 的明文监听地址/端口/MQTT 凭据，确认页面成功、约 1.5 s 重启、
+NVS 回读校验通过并连接 Wi-Fi 和 EMQX（后端经 EMQX 看到 availability/state 才证明
+走 broker 而非 HTTP）。再验证：非法表单显示 400 且旧配置不变；串口 `provision`
+重新打开门户/AP、`clear` 删除 `net_cfg` 并进入配网（清除后若存在有效编译期默认
+则重启会使用默认值）；断电重启后仍用 NVS 有效记录；串口日志与门户页面不回显任何
+密码；门户启动失败每 3 s 重试且不阻塞安全循环；仅在配网期间出现开放 AP。上述均
+未执行；验证时不要将真实凭据写入日志、截图或提交到仓库。
 
 上板后至少核对：串口启动顺序（GPIO LOW → Wi-Fi → SNTP → MQTT 5 CONNECT）；串口
 `[i2c] found address ...` 日志并确认实际地址（必要时只改 `kSensorConfig` 的探测顺序/

@@ -1,33 +1,76 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <WiFi.h>
 
 #include "app/App.h"
+#include "app/Esp32Clock.h"
+#include "app/Esp32NvsStore.h"
+#include "app/Esp32WifiProvisioning.h"
+#include "app/MqttTransport.h"
+#include "app/WifiTime.h"
 
 #ifndef WOLFMQTT_V5
 #error "This firmware requires wolfMQTT with WOLFMQTT_V5 enabled (MQTT 5.0)."
 #endif
 
-#include <esp_random.h>
-#include <esp_timer.h>
-#include <sys/time.h>
 #include <wolfmqtt/version.h>
 
 #include <cstddef>
+#include <cstdio>
+#include <string>
 #include <utility>
 
 namespace app {
 namespace {
 
 constexpr std::size_t kMaxInboundPerLoop = 4;
+constexpr std::size_t kConsoleLineMaxBytes = 96;
 
-int64_t nowMs() {
-  struct timeval tv {};
-  gettimeofday(&tv, nullptr);
-  return static_cast<int64_t>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
+std::string textOrEmpty(const char* value) {
+  return value == nullptr ? std::string() : std::string(value);
 }
 
-uint64_t uptimeMs() {
-  return static_cast<uint64_t>(esp_timer_get_time() / 1000);
+// Build-time defaults are only a seed for installs that do not use the local
+// portal. They are validated with the same rules as a portal submission.
+ProvisioningConfig compiledProvisioningConfig() {
+  ProvisioningConfig config;
+  config.wifiSsid = textOrEmpty(kAppConfig.wifi.ssid);
+  config.wifiPassword = textOrEmpty(kAppConfig.wifi.password);
+  config.brokerHost = textOrEmpty(kAppConfig.emqxBroker.host);
+  config.brokerPort = kAppConfig.emqxBroker.port;
+  config.brokerUsername = textOrEmpty(kAppConfig.emqxBroker.username);
+  config.brokerPassword = textOrEmpty(kAppConfig.emqxBroker.password);
+  config.deviceId = textOrEmpty(kAppConfig.device.id);
+  config.sntpServer = textOrEmpty(kAppConfig.wifi.sntpServer);
+  return config;
+}
+
+std::string makeSetupApName() {
+  const uint64_t mac = ESP.getEfuseMac();
+  char suffix[8] = {};
+  std::snprintf(suffix, sizeof(suffix), "%06llX",
+                static_cast<unsigned long long>(mac & 0xFFFFFFULL));
+  return std::string("SmartHomeHub-Setup-") + suffix;
+}
+
+std::string normalizeConsoleCommand(const std::string& line) {
+  std::size_t begin = 0;
+  std::size_t end = line.size();
+  while (begin < end && (line[begin] == ' ' || line[begin] == '\t')) {
+    ++begin;
+  }
+  while (end > begin &&
+         (line[end - 1] == ' ' || line[end - 1] == '\t')) {
+    --end;
+  }
+  std::string command;
+  command.reserve(end - begin);
+  for (std::size_t i = begin; i < end; ++i) {
+    const char c = line[i];
+    command.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                             : c);
+  }
+  return command;
 }
 
 std::string inboundMessageId(const std::string& payload) {
@@ -57,19 +100,28 @@ bool deviceStateChanged(const DeviceState& before, const DeviceState& after) {
 }  // namespace
 
 App& App::instance() {
-  static App instance;
+  static Esp32Clock clock;
+  static Esp32NvsStore nvsStore;
+  static Esp32WifiProvisioning provisioningPortal;
+  static App instance(clock, nvsStore, provisioningPortal);
   return instance;
 }
 
-App::App()
-    : config_(kAppConfig),
+App::App(IClock& clock, INvsStore& nvsStore,
+         IWifiProvisioning& provisioningPortal)
+    : clock_(clock),
+      nvsStore_(nvsStore),
+      provisioningPortal_(provisioningPortal),
+      config_(kAppConfig),
       fan_(config_.hardware.fanGpio, config_.hardware.buzzerGpio),
-      wifiTime_(config_.wifi, config_.mqttTuning.wifiKickIntervalMs),
-      mqtt_(config_.mqtt, config_.mqttTuning) {}
+      provisioningStore_(nvsStore_),
+      provisioningSession_(provisioningPortal_, provisioningStore_, clock_),
+      reconnect_(config_.mqttTuning.reconnectInitialMs,
+                 config_.mqttTuning.reconnectMaxMs) {}
 
 std::string App::makeUuidV4() {
   uint8_t bytes[16];
-  esp_fill_random(bytes, sizeof(bytes));
+  clock_.fillRandomBytes(bytes, sizeof(bytes));
   bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0F) | 0x40);
   bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3F) | 0x80);
   return formatUuidV4(bytes);
@@ -84,25 +136,37 @@ void App::begin() {
   Serial.begin(115200);
   delay(150);
   Serial.println();
-  Serial.printf("SmartEnvHub Phase 4 firmware %s\n",
-                config_.device.firmwareVersion);
+  Serial.printf("SmartHomeHub Phase 4 firmware %s (local provisioning)\n",
+                kAppConfig.device.firmwareVersion);
+  Serial.println(
+      "[topology] MQTT 5.0 client -> EMQX MQTT broker only; the Spring "
+      "backend HTTP API is never called");
 
   fan_.begin();
 
-  std::string configError;
-  if (!validateConfig(config_, configError)) {
-    Serial.printf("[config] %s\n", configError.c_str());
+  // Runtime provisioning in NVS wins over build-time defaults. A corrupt or
+  // absent NVS record falls back to compiled defaults only if those validate.
+  StartupNetworkSelection selection =
+      resolveStartupNetwork(provisioningStore_, compiledProvisioningConfig());
+  if (!selection.usable()) {
+    Serial.printf(
+        "[config] no usable network configuration in NVS or compiled "
+        "defaults: %s\n",
+        selection.error.c_str());
     Serial.println(
-        "[config] Missing/invalid configuration. Copy include/secrets.example.h "
-        "to include/secrets.h or provide the APP_* environment variables, then "
-        "rebuild.");
-    Serial.println(
-        "[config] Network and MQTT are disabled; fan and buzzer remain safely "
-        "LOW.");
-    while (true) {
-      delay(1000);
-    }
+        "[provision] entering non-blocking local setup portal; fan/buzzer "
+        "remain LOW");
+    enterProvisioningMode();
+    return;
   }
+  const char* source = "NVS";
+  if (selection.source == StartupConfigSource::kCompiledDefaults) {
+    Serial.println(
+        "[config] no valid network provisioning record in NVS; trying "
+        "build-time defaults");
+    source = "compiled defaults";
+  }
+  applyNetworkConfig(std::move(selection.config), source);
 
   sensors_.begin(config_.sensors);
 
@@ -116,7 +180,8 @@ void App::begin() {
         return configStore_.save(next);
       }));
   telemetryScheduler_.reset(
-      new TelemetryScheduler(runtimeConfig_.telemetryIntervalMs, millis()));
+      new TelemetryScheduler(runtimeConfig_.telemetryIntervalMs,
+                             clock_.millis()));
   Serial.printf(
       "[config] runtime appliedVersion=%lu telemetryIntervalMs=%lu "
       "heartbeatIntervalMs=%lu (%s)\n",
@@ -158,31 +223,44 @@ void App::begin() {
                 config_.device.id, clientId_.c_str(), bootId_.c_str());
   Serial.printf("[topics] subscribe: %s ; %s ; %s\n", topicCommand_.c_str(),
                 topicConfig_.c_str(), topicAutomation_.c_str());
-  Serial.printf("[mqtt] broker=%s:%u MQTT 5.0 via wolfMQTT %s (WOLFMQTT_V5)\n",
-                config_.mqtt.host,
-                static_cast<unsigned>(config_.mqtt.port),
+  Serial.printf(
+      "[mqtt] EMQX broker=%s:%u MQTT 5.0 via wolfMQTT %s (WOLFMQTT_V5, "
+      "plaintext TCP only)\n",
+                config_.emqxBroker.host,
+                static_cast<unsigned>(config_.emqxBroker.port),
                 LIBWOLFMQTT_VERSION_STRING);
 
-  const uint32_t now = millis();
-  wifiTime_.begin(now);
-  nextMqttAttemptMs_ = now;
-  backoffMs_ = config_.mqttTuning.reconnectInitialMs;
+  wifiLink_.reset(
+      new WifiTime(config_.wifi, config_.mqttTuning.wifiKickIntervalMs));
+  mqtt_.reset(new MqttTransport(config_.emqxBroker, config_.mqttTuning));
+  const uint32_t now = clock_.millis();
+  wifiLink_->begin(now);
+  reconnect_.reset(now);
+  Serial.println(
+      "[console] serial commands at 115200 baud: help, status, provision, "
+      "clear, reboot");
 }
 
 void App::loop() {
-  const uint32_t tick = millis();
-  const WifiTime::Events net = wifiTime_.poll(tick);
+  serviceConsole();
+  if (provisioningMode_) {
+    serviceProvisioningLoop();
+    return;
+  }
+
+  const uint32_t tick = clock_.millis();
+  const WifiLinkEvents net = wifiLink_->poll(tick);
 
   if (!net.connected) {
-    if (online_ || mqtt_.isInitialized()) {
+    if (online_ || mqtt_->isInitialized()) {
       Serial.println("[wifi] link lost; closing MQTT session");
-      mqtt_.close(false);
+      mqtt_->close(false);
       telemetryInFlight_ = false;
       sensors_.cancelSample();
     }
     online_ = false;
     if (net.linkLost) {
-      backoffMs_ = config_.mqttTuning.reconnectInitialMs;
+      reconnect_.onLinkLost();
     }
     // DEVICE automation is local: sampling and rule evaluation continue
     // without Wi-Fi/MQTT. Online-only publishing is skipped by serviceTelemetry.
@@ -192,7 +270,7 @@ void App::loop() {
   }
 
   if (net.linkUp) {
-    nextMqttAttemptMs_ = tick;
+    reconnect_.onLinkUp(tick);
   }
   if (!net.timeSynced) {
     serviceTelemetry(tick);
@@ -206,27 +284,27 @@ void App::loop() {
     return;
   }
 
-  if (static_cast<int32_t>(tick - nextMqttAttemptMs_) >= 0) {
-    Serial.println("[mqtt] attempting connection...");
+  if (reconnect_.due(tick)) {
+    Serial.println("[mqtt] attempting EMQX broker connection...");
     if (startMqttAttempt()) {
-      wifiTime_.noteHealthy(millis());
+      wifiLink_->noteHealthy(clock_.millis());
     } else {
-      mqtt_.close(false);
+      mqtt_->close(false);
       scheduleReconnect();
     }
   }
 
-  serviceTelemetry(millis());
+  serviceTelemetry(clock_.millis());
   delay(5);
 }
 
 bool App::publishMessage(PublishChannel channel, const std::string& payload) {
-  if (!mqtt_.isConnected()) {
+  if (!mqtt_ || !mqtt_->isConnected()) {
     Serial.println("[mqtt] publish skipped: not connected");
     return false;
   }
   const std::string topic = topics_->topicFor(channel);
-  return mqtt_.publish(topic, payload, isRetainedChannel(channel));
+  return mqtt_->publish(topic, payload, isRetainedChannel(channel));
 }
 
 bool App::publishBatch(const std::vector<OutgoingMessage>& messages) {
@@ -241,7 +319,7 @@ bool App::publishBatch(const std::vector<OutgoingMessage>& messages) {
 bool App::subscribeRequiredTopics() {
   const std::vector<std::string> filters{topicCommand_, topicConfig_,
                                          topicAutomation_};
-  return mqtt_.subscribe(filters);
+  return mqtt_->subscribe(filters);
 }
 
 bool App::beginOnlineSession() {
@@ -249,7 +327,7 @@ bool App::beginOnlineSession() {
     return false;
   }
 
-  const int64_t timestamp = nowMs();
+  const int64_t timestamp = clock_.epochMs();
   const char* reason = onlineAnnounced_ ? "reconnect" : "boot";
   const std::string availability =
       buildAvailabilityJson(nextMessageId(), timestamp, true, reason);
@@ -273,13 +351,13 @@ bool App::beginOnlineSession() {
     bootEventSent_ = true;
   }
 
-  lastHeartbeatMs_ = millis();
+  lastHeartbeatMs_ = clock_.millis();
   if (telemetryScheduler_) {
     telemetryScheduler_->reset(lastHeartbeatMs_);
   }
   telemetryInFlight_ = false;
   sensors_.cancelSample();
-  backoffMs_ = config_.mqttTuning.reconnectInitialMs;
+  reconnect_.onSessionEstablished();
   Serial.printf(
       "[online] availability=online reason=%s, subscriptions active, retained "
       "state sent\n",
@@ -291,9 +369,10 @@ bool App::beginOnlineSession() {
 // its messageId, is built here and never reused by another CONNECT.
 bool App::startMqttAttempt() {
   willTopic_ = topicAvailability_;
-  willPayload_ = buildAvailabilityJson(nextMessageId(), nowMs(), false, "lwt");
+  willPayload_ =
+      buildAvailabilityJson(nextMessageId(), clock_.epochMs(), false, "lwt");
 
-  if (!mqtt_.connect(clientId_, willTopic_, willPayload_)) {
+  if (!mqtt_->connect(clientId_, willTopic_, willPayload_)) {
     return false;
   }
   if (!beginOnlineSession()) {
@@ -306,7 +385,7 @@ bool App::startMqttAttempt() {
 // ---- Inbound commands and liveness ------------------------------------------
 
 // Returns false when MQTT must be torn down and retried.
-bool App::processInbound(const MqttTransport::Inbound& inbound) {
+bool App::processInbound(const IMqttTransport::Inbound& inbound) {
   if (inbound.topic == topicConfig_) {
     return handleConfigMessage(inbound.payload);
   }
@@ -321,7 +400,8 @@ bool App::processInbound(const MqttTransport::Inbound& inbound) {
     return true;
   }
 
-  CommandHandler::Batch batch = handler_->onCommand(inbound.payload, nowMs());
+  CommandHandler::Batch batch =
+      handler_->onCommand(inbound.payload, clock_.epochMs());
   if (batch.executeFan) {
     if (batch.replies.size() != 1 ||
         batch.replies[0].channel != PublishChannel::CommandAck) {
@@ -338,7 +418,7 @@ bool App::processInbound(const MqttTransport::Inbound& inbound) {
 
     const bool gpioOk = fan_.setPower(batch.fanPower);
     CommandHandler::Batch completion =
-        handler_->completeFanExecution(gpioOk, nowMs());
+        handler_->completeFanExecution(gpioOk, clock_.epochMs());
     if (!publishBatch(completion.replies)) {
       // The command is already cached (and on success the GPIO/state already
       // changed). Reconnect republishes state and duplicate commands replay
@@ -407,7 +487,7 @@ bool App::handleConfigMessage(const std::string& payload) {
   }
 
   const std::string event = buildConfigAppliedJson(
-      nextMessageId(), correlationId, nowMs(), decision.reportedVersion,
+      nextMessageId(), correlationId, clock_.epochMs(), decision.reportedVersion,
       decision.success, decision.errorMessage);
   return publishMessage(PublishChannel::Event, event);
 }
@@ -422,7 +502,7 @@ bool App::handleAutomationMessage(const std::string& payload) {
   }
   const DeviceState stateBefore = state_;
   const AutomationDecision decision = automationController_->accept(
-      payload, millis(),
+      payload, clock_.millis(),
       [this](const AutomationAction& action) {
         return automationExecutor_->execute(action);
       });
@@ -453,7 +533,8 @@ bool App::handleAutomationMessage(const std::string& payload) {
   }
 
   const std::string applied = buildAutomationAppliedJson(
-      nextMessageId(), decision.messageId, nowMs(), decision.reportedVersion,
+      nextMessageId(), decision.messageId, clock_.epochMs(),
+      decision.reportedVersion,
       decision.success, decision.errorMessage);
   if (!publishMessage(PublishChannel::Event, applied)) {
     return false;
@@ -467,7 +548,7 @@ bool App::handleAutomationMessage(const std::string& payload) {
   }
   if (deviceStateChanged(stateBefore, state_)) {
     const std::string state =
-        buildStateJson(nextMessageId(), nowMs(), state_);
+        buildStateJson(nextMessageId(), clock_.epochMs(), state_);
     if (!publishMessage(PublishChannel::State, state)) {
       return false;
     }
@@ -482,7 +563,7 @@ bool App::publishAutomationOutcomes(
   }
   for (const AutomationOutcome& outcome : outcomes) {
     const std::string event = buildAutomationExecutedJson(
-        nextMessageId(), nowMs(), outcome.ruleId, outcome.ruleVersion,
+      nextMessageId(), clock_.epochMs(), outcome.ruleId, outcome.ruleVersion,
         outcome.edge, outcome.success, outcome.errorCode,
         outcome.errorMessage);
     if (!publishMessage(PublishChannel::Event, event)) {
@@ -500,9 +581,9 @@ bool App::publishAutomationOutcomes(
 }
 
 bool App::drainInboundQueue() {
-  MqttTransport::Inbound inbound;
+  IMqttTransport::Inbound inbound;
   std::size_t processed = 0;
-  while (processed < kMaxInboundPerLoop && mqtt_.popInbound(inbound)) {
+  while (processed < kMaxInboundPerLoop && mqtt_->popInbound(inbound)) {
     ++processed;
     if (!processInbound(inbound)) {
       return false;
@@ -518,7 +599,7 @@ bool App::serviceHeartbeatIfDue(uint32_t tick) {
   }
   lastHeartbeatMs_ = tick;
   const std::string heartbeat =
-      buildHeartbeatJson(nextMessageId(), nowMs(), uptimeMs());
+      buildHeartbeatJson(nextMessageId(), clock_.epochMs(), clock_.uptimeMs());
   return publishMessage(PublishChannel::Event, heartbeat);
 }
 
@@ -558,7 +639,7 @@ bool App::serviceTelemetry(uint32_t tick) {
   }
 
   const std::string telemetry =
-      buildTelemetryJson(nextMessageId(), nowMs(), snapshot);
+      buildTelemetryJson(nextMessageId(), clock_.epochMs(), snapshot);
   if (!publishMessage(PublishChannel::Telemetry, telemetry)) {
     return false;
   }
@@ -570,7 +651,7 @@ bool App::serviceTelemetry(uint32_t tick) {
       continue;
     }
     const std::string fault = buildSensorFaultJson(
-        nextMessageId(), nowMs(), metric, reading.faultCode,
+        nextMessageId(), clock_.epochMs(), metric, reading.faultCode,
         reading.faultMessage);
     if (!publishMessage(PublishChannel::Event, fault)) {
       return false;
@@ -583,7 +664,7 @@ bool App::serviceTelemetry(uint32_t tick) {
   }
   if (deviceStateChanged(stateBefore, state_)) {
     const std::string state =
-        buildStateJson(nextMessageId(), nowMs(), state_);
+        buildStateJson(nextMessageId(), clock_.epochMs(), state_);
     if (!publishMessage(PublishChannel::State, state)) {
       return false;
     }
@@ -592,32 +673,19 @@ bool App::serviceTelemetry(uint32_t tick) {
 }
 
 void App::scheduleReconnect() {
-  const MqttTuning& tuning = config_.mqttTuning;
-  uint32_t base = backoffMs_;
-  if (base < tuning.reconnectInitialMs) {
-    base = tuning.reconnectInitialMs;
-  }
-  if (base > tuning.reconnectMaxMs) {
-    base = tuning.reconnectMaxMs;
-  }
-  const uint32_t jitterSpan = base / 4;
-  const uint32_t jitter =
-      jitterSpan > 0 ? (esp_random() % (jitterSpan + 1)) : 0;
-  const uint32_t delayMs = base - jitter;  // 0.75..1.0 x base
-  nextMqttAttemptMs_ = millis() + delayMs;
-  backoffMs_ = base > (tuning.reconnectMaxMs / 2) ? tuning.reconnectMaxMs
-                                                   : base * 2;
+  const ReconnectPlan plan =
+      reconnect_.scheduleAfterFailure(clock_.millis(), clock_.randomUint32());
   online_ = false;
   Serial.printf(
       "[mqtt] reconnect in %lu ms (next backoff %lu ms, jitter=%lu ms)\n",
-      static_cast<unsigned long>(delayMs),
-      static_cast<unsigned long>(backoffMs_),
-      static_cast<unsigned long>(jitter));
+      static_cast<unsigned long>(plan.delayMs),
+      static_cast<unsigned long>(plan.nextBackoffMs),
+      static_cast<unsigned long>(plan.jitterMs));
 }
 
 void App::failTransport(const char* where) {
   Serial.printf("[mqtt] connection lost (%s); closing and backing off\n", where);
-  mqtt_.close(false);
+  mqtt_->close(false);
   scheduleReconnect();
 }
 
@@ -628,26 +696,215 @@ void App::runOnlineLoop(uint32_t tick) {
   }
   // A 200 ms poll is far below the 30 s keepalive and lets heartbeat run on
   // time; wolfMQTT reschedules its PINGREQ at the start of each wait call.
-  const MqttTransport::PollResult result =
-      mqtt_.poll(static_cast<int>(config_.mqttTuning.pollTimeoutMs));
-  if (result == MqttTransport::PollResult::kError) {
+  const IMqttTransport::PollResult result =
+      mqtt_->poll(static_cast<int>(config_.mqttTuning.pollTimeoutMs));
+  if (result == IMqttTransport::PollResult::kError) {
     failTransport("mqtt wait");
     return;
   }
-  if (result == MqttTransport::PollResult::kMessage) {
+  if (result == IMqttTransport::PollResult::kMessage) {
     if (!drainInboundQueue()) {
       failTransport("publish while processing inbound");
       return;
     }
   }
-  if (!serviceHeartbeatIfDue(millis())) {
+  if (!serviceHeartbeatIfDue(clock_.millis())) {
     failTransport("heartbeat publish");
     return;
   }
-  if (!serviceTelemetry(millis())) {
+  if (!serviceTelemetry(clock_.millis())) {
     failTransport("telemetry publish");
   }
   (void)tick;
+}
+
+// ---- Local provisioning and serial recovery ---------------------------------
+
+// The selected ProvisioningConfig is moved into activeNetwork_ once. AppConfig
+// keeps only views into those stable strings; credentials are never logged.
+void App::applyNetworkConfig(ProvisioningConfig network, const char* source) {
+  activeNetwork_ = std::move(network);
+  config_.wifi = WifiConfig{activeNetwork_.wifiSsid.c_str(),
+                            activeNetwork_.wifiPassword.c_str(),
+                            activeNetwork_.sntpServer.c_str()};
+  config_.emqxBroker =
+      EmqxBrokerConfig{activeNetwork_.brokerHost.c_str(),
+                       activeNetwork_.brokerPort,
+                       activeNetwork_.brokerUsername.c_str(),
+                       activeNetwork_.brokerPassword.c_str()};
+  config_.device.id = activeNetwork_.deviceId.c_str();
+  Serial.printf(
+      "[config] active source=%s deviceId=%s EMQX broker=%s:%u "
+      "(credentials hidden)\n",
+      source != nullptr ? source : "unknown", config_.device.id,
+      config_.emqxBroker.host,
+      static_cast<unsigned>(config_.emqxBroker.port));
+}
+
+void App::enterProvisioningMode() {
+  if (mqtt_) {
+    mqtt_->close(false);
+    mqtt_.reset();
+  }
+  wifiLink_.reset();
+  online_ = false;
+  telemetryInFlight_ = false;
+  sensors_.cancelSample();
+  if (provisioningSession_.active()) {
+    provisioningSession_.end();
+  }
+  if (provisioningPortal_.isRunning()) {
+    provisioningPortal_.end();
+  }
+  WiFi.disconnect(true, false);
+  WiFi.mode(WIFI_OFF);
+  if (provisioningApName_.empty()) {
+    provisioningApName_ = makeSetupApName();
+  }
+  provisioningMode_ = true;
+  startProvisioningPortal();
+}
+
+void App::startProvisioningPortal() {
+  if (provisioningSession_.begin(provisioningApName_)) {
+    Serial.printf(
+        "[provision] SoftAP SSID=%s (open, local setup only); open %s in a "
+        "browser\n",
+        provisioningPortal_.accessPointName().c_str(),
+        provisioningPortal_.portalUrl().c_str());
+    Serial.println(
+        "[provision] submit Wi-Fi + EMQX broker settings, or type 'clear' / "
+        "'reboot' over serial");
+    return;
+  }
+  provisioningRetryAtMs_ = clock_.millis() + 3000;
+  Serial.printf("[provision] setup portal failed to start (%s); retrying in 3 s\n",
+                provisioningSession_.lastError().c_str());
+}
+
+void App::serviceProvisioningLoop() {
+  if (!provisioningSession_.active()) {
+    if (static_cast<int32_t>(clock_.millis() - provisioningRetryAtMs_) >= 0) {
+      startProvisioningPortal();
+    }
+    delay(5);
+    return;
+  }
+  provisioningSession_.poll();
+  if (provisioningSession_.restartDue()) {
+    Serial.println("[provision] restarting to apply the saved configuration");
+    Serial.flush();
+    delay(50);
+    ESP.restart();
+    return;
+  }
+  delay(2);
+}
+
+void App::serviceConsole() {
+  while (Serial.available() > 0) {
+    const int value = Serial.read();
+    if (value < 0) {
+      break;
+    }
+    if (value == '\r') {
+      continue;
+    }
+    if (value == '\n') {
+      if (consoleLineOverflow_) {
+        Serial.println("[console] command too long; ignored (type 'help')");
+      } else if (!consoleLine_.empty()) {
+        handleConsoleCommand(normalizeConsoleCommand(consoleLine_));
+      }
+      consoleLine_.clear();
+      consoleLineOverflow_ = false;
+      continue;
+    }
+    if (consoleLine_.size() < kConsoleLineMaxBytes) {
+      consoleLine_.push_back(static_cast<char>(value));
+    } else {
+      consoleLineOverflow_ = true;
+    }
+  }
+}
+
+void App::handleConsoleCommand(const std::string& command) {
+  if (command.empty()) {
+    return;
+  }
+  if (command == "help") {
+    Serial.println(
+        "[console] help | status | provision (start SoftAP setup) | clear "
+        "(erase network config) | reboot");
+    return;
+  }
+  if (command == "status") {
+    printStatus();
+    return;
+  }
+  if (command == "provision") {
+    if (provisioningSession_.active()) {
+      Serial.printf("[provision] already active: SSID=%s URL=%s\n",
+                    provisioningPortal_.accessPointName().c_str(),
+                    provisioningPortal_.portalUrl().c_str());
+      return;
+    }
+    Serial.println("[provision] leaving normal mode for local setup");
+    enterProvisioningMode();
+    return;
+  }
+  if (command == "clear") {
+    if (provisioningSession_.active()) {
+      if (provisioningSession_.restartScheduled()) {
+        Serial.println(
+            "[provision] restart already pending; configuration is locked");
+        return;
+      }
+      const ProvisioningResponse response = provisioningSession_.onClear();
+      Serial.printf("[provision] %s\n", response.message.c_str());
+      return;
+    }
+    if (!provisioningStore_.clear()) {
+      Serial.println(
+          "[provision] NVS clear/read-back verification failed; configuration "
+          "not changed");
+      return;
+    }
+    Serial.println("[provision] NVS network configuration cleared");
+    enterProvisioningMode();
+    return;
+  }
+  if (command == "reboot") {
+    Serial.println("[console] rebooting");
+    Serial.flush();
+    delay(100);
+    ESP.restart();
+    return;
+  }
+  Serial.println("[console] unknown command; type 'help'");
+}
+
+void App::printStatus() {
+  if (provisioningMode_ || provisioningSession_.active()) {
+    Serial.printf(
+        "[status] provisioning=%s restartPending=%s SoftAP=%s URL=%s "
+        "lastError=%s\n",
+        provisioningSession_.active() ? "active" : "retrying",
+        provisioningSession_.restartScheduled() ? "yes" : "no",
+        provisioningPortal_.accessPointName().c_str(),
+        provisioningPortal_.portalUrl().c_str(),
+        provisioningSession_.lastError().c_str());
+    return;
+  }
+  Serial.printf(
+      "[status] online=%s deviceId=%s EMQX broker=%s:%u wifi=%s "
+      "brokerUsername=%s credentials=hidden\n",
+      online_ ? "yes" : "no",
+      config_.device.id != nullptr ? config_.device.id : "",
+      config_.emqxBroker.host != nullptr ? config_.emqxBroker.host : "",
+      static_cast<unsigned>(config_.emqxBroker.port),
+      activeNetwork_.wifiSsid.empty() ? "missing" : "configured",
+      activeNetwork_.brokerUsername.empty() ? "none" : "configured");
 }
 
 }  // namespace app

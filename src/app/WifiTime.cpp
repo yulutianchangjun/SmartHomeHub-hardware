@@ -36,8 +36,8 @@ void WifiTime::begin(std::uint32_t nowMs) {
   timeSynced_ = false;
 }
 
-WifiTime::Events WifiTime::poll(std::uint32_t nowMs) {
-  Events events;
+WifiLinkEvents WifiTime::poll(std::uint32_t nowMs) {
+  WifiLinkEvents events;
 
   if (WiFi.status() != WL_CONNECTED) {
     if (wifiWasUp_) {
