@@ -1,4 +1,4 @@
-// SmartEnvHub Phase 2 firmware entry point.
+// SmartEnvHub Phase 3 firmware entry point.
 //
 // All behavior lives in src/app/ classes (declared in include/app/):
 //   App           top-level lifecycle (begin/loop) and protocol orchestration
@@ -6,6 +6,8 @@
 //   MqttTransport wolfMQTT MQTT 5.0 session/publish/subscribe/receive
 //   FanControl    safety-low GPIO setup and GPIO26 fan output
 //   AppConfig     centralized typed configuration (pins, broker, tuning)
+//   SensorHub     I2C sensors and LD2410C OUT presence input
+//   ConfigStore   NVS persistence for runtime config
 // setup() and loop() intentionally contain only these two entry calls.
 
 #include <Arduino.h>

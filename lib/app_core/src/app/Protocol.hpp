@@ -32,6 +32,7 @@ enum class PublishChannel {
   State,
   Availability,
   Event,
+  Telemetry,
 };
 
 struct OutgoingMessage {
@@ -52,6 +53,7 @@ class Topics {
   std::string availability() const;
   std::string config() const;
   std::string automation() const;
+  std::string telemetryEnvironment() const;
   std::string clientId() const;
   std::string topicFor(PublishChannel channel) const;
 

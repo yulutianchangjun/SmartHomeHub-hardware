@@ -7,9 +7,14 @@
 
 #include "app/AppConfig.h"
 #include "app/CommandHandler.hpp"
+#include "app/ConfigController.hpp"
+#include "app/ConfigStore.h"
 #include "app/FanControl.h"
 #include "app/MqttTransport.h"
 #include "app/Protocol.hpp"
+#include "app/SensorHub.h"
+#include "app/Telemetry.hpp"
+#include "app/TelemetryRuntime.hpp"
 #include "app/WifiTime.h"
 
 namespace app {
@@ -35,8 +40,10 @@ class App {
   bool beginOnlineSession();
   bool startMqttAttempt();
   bool processInbound(const MqttTransport::Inbound& inbound);
+  bool handleConfigMessage(const std::string& payload);
   bool drainInboundQueue();
   bool serviceHeartbeatIfDue(uint32_t tick);
+  bool serviceTelemetry(uint32_t tick);
   void scheduleReconnect();
   void failTransport(const char* where);
   void runOnlineLoop(uint32_t tick);
@@ -47,9 +54,15 @@ class App {
   FanControl fan_;
   WifiTime wifiTime_;
   MqttTransport mqtt_;
+  ConfigStore configStore_;
+  SensorHub sensors_;
 
   std::unique_ptr<Topics> topics_;
   std::unique_ptr<CommandHandler> handler_;
+  std::unique_ptr<ConfigController> configController_;
+  std::unique_ptr<TelemetryScheduler> telemetryScheduler_;
+  SensorFaultLimiter sensorFaultLimiter_;
+  RuntimeConfig runtimeConfig_{};
   DeviceState state_;
   std::string clientId_;
   std::string topicCommand_;
@@ -66,6 +79,7 @@ class App {
   uint32_t backoffMs_ = 0;
   uint32_t nextMqttAttemptMs_ = 0;
   uint32_t lastHeartbeatMs_ = 0;
+  bool telemetryInFlight_ = false;
 };
 
 }  // namespace app

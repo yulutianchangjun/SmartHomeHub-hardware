@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <ArduinoJson.h>
 
 #include "app/App.h"
 
@@ -27,6 +28,19 @@ int64_t nowMs() {
 
 uint64_t uptimeMs() {
   return static_cast<uint64_t>(esp_timer_get_time() / 1000);
+}
+
+std::string inboundMessageId(const std::string& payload) {
+  JsonDocument doc;
+  if (deserializeJson(doc, payload) || !doc.is<JsonObject>()) {
+    return {};
+  }
+  const JsonVariant value = doc["messageId"];
+  if (!value.is<const char*>()) {
+    return {};
+  }
+  const char* id = value.as<const char*>();
+  return id != nullptr ? std::string(id) : std::string();
 }
 
 }  // namespace
@@ -59,7 +73,7 @@ void App::begin() {
   Serial.begin(115200);
   delay(150);
   Serial.println();
-  Serial.printf("SmartEnvHub Phase 2 firmware %s\n",
+  Serial.printf("SmartEnvHub Phase 3 firmware %s\n",
                 config_.device.firmwareVersion);
 
   fan_.begin();
@@ -78,6 +92,27 @@ void App::begin() {
       delay(1000);
     }
   }
+
+  sensors_.begin(config_.sensors);
+
+  // Defaults come from compiled configuration; a persisted record replaces
+  // them only after its magic, layout, CRC and ranges all validate.
+  runtimeConfig_ = RuntimeConfig{};
+  runtimeConfig_.heartbeatIntervalMs = config_.device.heartbeatIntervalMs;
+  const bool restored = configStore_.load(runtimeConfig_);
+  configController_.reset(new ConfigController(
+      runtimeConfig_, [this](const RuntimeConfig& next) {
+        return configStore_.save(next);
+      }));
+  telemetryScheduler_.reset(
+      new TelemetryScheduler(runtimeConfig_.telemetryIntervalMs, millis()));
+  Serial.printf(
+      "[config] runtime appliedVersion=%lu telemetryIntervalMs=%lu "
+      "heartbeatIntervalMs=%lu (%s)\n",
+      static_cast<unsigned long>(runtimeConfig_.appliedVersion),
+      static_cast<unsigned long>(runtimeConfig_.telemetryIntervalMs),
+      static_cast<unsigned long>(runtimeConfig_.heartbeatIntervalMs),
+      restored ? "NVS" : "defaults");
 
   topics_.reset(new Topics(config_.device.id));
   clientId_ = topics_->clientId();
@@ -111,6 +146,8 @@ void App::loop() {
     if (online_ || mqtt_.isInitialized()) {
       Serial.println("[wifi] link lost; closing MQTT session");
       mqtt_.close(false);
+      telemetryInFlight_ = false;
+      sensors_.cancelSample();
     }
     online_ = false;
     if (net.linkLost) {
@@ -201,6 +238,11 @@ bool App::beginOnlineSession() {
   }
 
   lastHeartbeatMs_ = millis();
+  if (telemetryScheduler_) {
+    telemetryScheduler_->reset(lastHeartbeatMs_);
+  }
+  telemetryInFlight_ = false;
+  sensors_.cancelSample();
   backoffMs_ = config_.mqttTuning.reconnectInitialMs;
   Serial.printf(
       "[online] availability=online reason=%s, subscriptions active, retained "
@@ -229,9 +271,12 @@ bool App::startMqttAttempt() {
 
 // Returns false when MQTT must be torn down and retried.
 bool App::processInbound(const MqttTransport::Inbound& inbound) {
+  if (inbound.topic == topicConfig_) {
+    return handleConfigMessage(inbound.payload);
+  }
   if (inbound.topic != topicCommand_) {
-    // config and automation are subscribed so their inbound data participates
-    // in liveness, but no remote non-fan capability is implemented in Phase 2.
+    // Automation remains subscribed for liveness only; no remote outbound
+    // automation capability is implemented in this firmware phase.
     Serial.printf(
         "[rx] non-command topic (%s, %u bytes) ignored after liveness refresh\n",
         inbound.topic.c_str(),
@@ -284,6 +329,52 @@ bool App::processInbound(const MqttTransport::Inbound& inbound) {
   return true;
 }
 
+// Applies only strictly newer config versions (ConfigController enforces
+// that), persists through ConfigStore, and correlates config_applied with the
+// inbound config envelope messageId. Nothing is applied when persistence fails.
+bool App::handleConfigMessage(const std::string& payload) {
+  ConfigDecision decision = configController_->accept(payload);
+  if (!decision.acknowledge) {
+    Serial.printf(
+        "[config] ignored (%u bytes): invalid envelope or missing messageId\n",
+        static_cast<unsigned>(payload.size()));
+    return true;
+  }
+
+  const std::string correlationId = inboundMessageId(payload);
+  if (correlationId.empty()) {
+    Serial.println("[config] internal error: accepted config has no messageId");
+    return false;
+  }
+
+  if (decision.success && decision.changed) {
+    runtimeConfig_ = decision.current;
+    if (telemetryScheduler_) {
+      telemetryScheduler_->setIntervalMs(runtimeConfig_.telemetryIntervalMs);
+    }
+    Serial.printf(
+        "[config] applied configVersion=%lu telemetryIntervalMs=%lu "
+        "heartbeatIntervalMs=%lu\n",
+        static_cast<unsigned long>(runtimeConfig_.appliedVersion),
+        static_cast<unsigned long>(runtimeConfig_.telemetryIntervalMs),
+        static_cast<unsigned long>(runtimeConfig_.heartbeatIntervalMs));
+  } else if (decision.success) {
+    Serial.printf(
+        "[config] duplicate/older version acknowledged; appliedVersion=%lu "
+        "unchanged\n",
+        static_cast<unsigned long>(runtimeConfig_.appliedVersion));
+  } else {
+    Serial.printf("[config] apply failed (%s): %s; keeping appliedVersion=%lu\n",
+                  decision.errorCode.c_str(), decision.errorMessage.c_str(),
+                  static_cast<unsigned long>(runtimeConfig_.appliedVersion));
+  }
+
+  const std::string event = buildConfigAppliedJson(
+      nextMessageId(), correlationId, nowMs(), decision.reportedVersion,
+      decision.success, decision.errorMessage);
+  return publishMessage(PublishChannel::Event, event);
+}
+
 bool App::drainInboundQueue() {
   MqttTransport::Inbound inbound;
   std::size_t processed = 0;
@@ -298,13 +389,57 @@ bool App::drainInboundQueue() {
 
 bool App::serviceHeartbeatIfDue(uint32_t tick) {
   if (static_cast<uint32_t>(tick - lastHeartbeatMs_) <
-      config_.device.heartbeatIntervalMs) {
+      runtimeConfig_.heartbeatIntervalMs) {
     return true;
   }
   lastHeartbeatMs_ = tick;
   const std::string heartbeat =
       buildHeartbeatJson(nextMessageId(), nowMs(), uptimeMs());
   return publishMessage(PublishChannel::Event, heartbeat);
+}
+
+// Telemetry runs only from the online loop (Wi-Fi + SNTP + MQTT connected).
+// One sample is in flight at a time; there is no buffering or catch-up of old
+// telemetry after an outage. Sensor faults are events, rate-limited per metric.
+bool App::serviceTelemetry(uint32_t tick) {
+  if (!telemetryScheduler_) {
+    return true;
+  }
+  if (!telemetryInFlight_ && telemetryScheduler_->due(tick)) {
+    telemetryScheduler_->markStarted(tick);
+    telemetryInFlight_ = sensors_.startSample(tick);
+  }
+  if (!telemetryInFlight_) {
+    return true;
+  }
+
+  SensorSnapshot snapshot{};
+  if (!sensors_.poll(tick, snapshot)) {
+    return true;
+  }
+  telemetryInFlight_ = false;
+
+  const std::string telemetry =
+      buildTelemetryJson(nextMessageId(), nowMs(), snapshot);
+  if (!publishMessage(PublishChannel::Telemetry, telemetry)) {
+    return false;
+  }
+
+  for (std::size_t i = 0; i < kMetricCount; ++i) {
+    const Metric metric = static_cast<Metric>(i);
+    const MetricReading& reading = snapshot[i];
+    if (reading.valid || !sensorFaultLimiter_.isAllowed(metric, tick)) {
+      continue;
+    }
+    const std::string fault = buildSensorFaultJson(
+        nextMessageId(), nowMs(), metric, reading.faultCode,
+        reading.faultMessage);
+    if (!publishMessage(PublishChannel::Event, fault)) {
+      return false;
+    }
+    sensorFaultLimiter_.mark(metric, tick);
+  }
+  return true;
 }
 
 void App::scheduleReconnect() {
@@ -358,6 +493,10 @@ void App::runOnlineLoop(uint32_t tick) {
   }
   if (!serviceHeartbeatIfDue(millis())) {
     failTransport("heartbeat publish");
+    return;
+  }
+  if (!serviceTelemetry(millis())) {
+    failTransport("telemetry publish");
   }
   (void)tick;
 }

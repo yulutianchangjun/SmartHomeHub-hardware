@@ -84,7 +84,7 @@
 #define APP_DEVICE_ID "esp32-main"
 #endif
 #ifndef APP_FIRMWARE_VERSION
-#define APP_FIRMWARE_VERSION "0.2.0-p2"
+#define APP_FIRMWARE_VERSION "0.3.0-p3"
 #endif
 #ifndef APP_HEARTBEAT_INTERVAL_MS
 #define APP_HEARTBEAT_INTERVAL_MS 30000UL
@@ -116,6 +116,25 @@ struct HardwareConfig {
   int buzzerGpio;
 };
 
+// Phase 3 sensor wiring (docs/hardware/GPIO_MAPPING.md and
+// HARDWARE_COMPONENTS.md). AHT20/BMP280/BH1750 share the I2C bus; the LD2410C
+// is sampled by its OUT pin only (GPIO27, input). Its active level is a board
+// assumption that still has to be confirmed on real hardware: set
+// presenceActiveHigh=false if this module's OUT idles high and pulls low on
+// presence. Addresses 0x38/0x23 are typical module addresses and are probed
+// again at boot; bmp280Address=0 auto-detects 0x76 then 0x77 by chip id.
+// UART2/GPIO16/17 are intentionally never configured.
+struct SensorConfig {
+  int i2cSdaGpio;
+  int i2cSclGpio;
+  std::uint32_t i2cClockHz;
+  std::uint8_t aht20Address;
+  std::uint8_t bmp280Address;
+  std::uint8_t bh1750Address;
+  int presenceGpio;
+  bool presenceActiveHigh;
+};
+
 struct MqttTuning {
   std::uint16_t keepaliveSeconds;
   std::uint32_t networkTimeoutMs;
@@ -136,6 +155,10 @@ inline constexpr DeviceConfig kDeviceConfig{
     APP_DEVICE_ID, APP_FIRMWARE_VERSION,
     static_cast<std::uint32_t>(APP_HEARTBEAT_INTERVAL_MS)};
 inline constexpr HardwareConfig kHardwareConfig{APP_FAN_GPIO, APP_BUZZER_GPIO};
+inline constexpr SensorConfig kSensorConfig{
+    /*i2cSdaGpio=*/21, /*i2cSclGpio=*/22, /*i2cClockHz=*/100000,
+    /*aht20Address=*/0x38, /*bmp280Address=*/0x00, /*bh1750Address=*/0x23,
+    /*presenceGpio=*/27, /*presenceActiveHigh=*/true};
 inline constexpr MqttTuning kMqttTuning{
     /*keepaliveSeconds=*/30, /*networkTimeoutMs=*/15000,
     /*connectTimeoutMs=*/25000, /*pollTimeoutMs=*/200,
@@ -147,11 +170,13 @@ struct AppConfig {
   MqttConfig mqtt;
   DeviceConfig device;
   HardwareConfig hardware;
+  SensorConfig sensors;
   MqttTuning mqttTuning;
 };
 
 inline constexpr AppConfig kAppConfig{kWifiConfig, kMqttConfig, kDeviceConfig,
-                                      kHardwareConfig, kMqttTuning};
+                                      kHardwareConfig, kSensorConfig,
+                                      kMqttTuning};
 inline constexpr int kMqttBufferBytes = 8192;
 
 static_assert(kHardwareConfig.fanGpio == 26,
@@ -165,6 +190,31 @@ static_assert(APP_MQTT_PORT >= 1 && APP_MQTT_PORT <= 65535,
 static_assert(APP_HEARTBEAT_INTERVAL_MS >= 5000UL &&
                   APP_HEARTBEAT_INTERVAL_MS <= 600000UL,
               "APP_HEARTBEAT_INTERVAL_MS must be 5000..600000.");
+static_assert(kSensorConfig.i2cSdaGpio == 21 && kSensorConfig.i2cSclGpio == 22,
+              "Phase 3 I2C bus is fixed to SDA=GPIO21 / SCL=GPIO22.");
+static_assert(kSensorConfig.presenceGpio == 27,
+              "LD2410C OUT is sampled only on GPIO27.");
+static_assert(kSensorConfig.i2cClockHz >= 10000 &&
+                  kSensorConfig.i2cClockHz <= 400000,
+              "I2C clock must be 10k..400k Hz.");
+static_assert(kSensorConfig.aht20Address >= 0x08 &&
+                  kSensorConfig.aht20Address <= 0x77 &&
+                  kSensorConfig.bh1750Address >= 0x08 &&
+                  kSensorConfig.bh1750Address <= 0x77 &&
+                  (kSensorConfig.bmp280Address == 0 ||
+                   kSensorConfig.bmp280Address == 0x76 ||
+                   kSensorConfig.bmp280Address == 0x77),
+              "Sensor I2C addresses must be valid 7-bit addresses.");
+static_assert(kSensorConfig.presenceGpio != 12 &&
+                  kSensorConfig.i2cSdaGpio != 12 &&
+                  kSensorConfig.i2cSclGpio != 12 &&
+                  kSensorConfig.presenceGpio != 16 &&
+                  kSensorConfig.presenceGpio != 17 &&
+                  kSensorConfig.i2cSdaGpio != 16 &&
+                  kSensorConfig.i2cSdaGpio != 17 &&
+                  kSensorConfig.i2cSclGpio != 16 &&
+                  kSensorConfig.i2cSclGpio != 17,
+              "GPIO12 is forbidden and UART2 GPIO16/17 must stay untouched.");
 
 // Runtime validation for string settings (empty/malformed values make the
 // firmware stay safely offline). Returns true when the configuration is usable.

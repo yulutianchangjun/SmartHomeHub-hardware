@@ -97,6 +97,9 @@ std::string Topics::event() const { return prefix() + "/event"; }
 std::string Topics::availability() const { return prefix() + "/availability"; }
 std::string Topics::config() const { return prefix() + "/config"; }
 std::string Topics::automation() const { return prefix() + "/automation"; }
+std::string Topics::telemetryEnvironment() const {
+  return prefix() + "/telemetry/environment";
+}
 std::string Topics::clientId() const { return "device-" + deviceId_; }
 
 std::string Topics::topicFor(PublishChannel channel) const {
@@ -111,6 +114,8 @@ std::string Topics::topicFor(PublishChannel channel) const {
       return availability();
     case PublishChannel::Event:
       return event();
+    case PublishChannel::Telemetry:
+      return telemetryEnvironment();
   }
   return event();
 }
