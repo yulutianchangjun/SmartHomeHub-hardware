@@ -1,0 +1,13 @@
+{
+  "name": "wolfMQTT",
+  "version": "2.2.0",
+  "description": "Vendored wolfMQTT MQTT 5 client subset with a local WOLFMQTT_V5 options header (GPL-3.0-or-later).",
+  "keywords": ["mqtt", "mqtt5"],
+  "license": "GPL-3.0-or-later",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "src"
+  }
+}
