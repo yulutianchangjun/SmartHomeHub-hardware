@@ -12,7 +12,7 @@ Import("env")  # noqa: F821 - provided by PlatformIO's SCons environment
 _STRING_KEYS = (
     "APP_WIFI_SSID",
     "APP_WIFI_PASSWORD",
-    "APP_MQTT_URI",
+    "APP_MQTT_HOST",
     "APP_MQTT_USERNAME",
     "APP_MQTT_PASSWORD",
     "APP_DEVICE_ID",
@@ -20,12 +20,29 @@ _STRING_KEYS = (
     "APP_FIRMWARE_VERSION",
 )
 
+_INT_KEYS = {
+    "APP_MQTT_PORT": (1, 65535),
+    "APP_HEARTBEAT_INTERVAL_MS": (5000, 600000),
+}
+
 for key in _STRING_KEYS:
     value = os.environ.get(key)
     if value is not None:
         # StringifyMacro correctly escapes quotes/backslashes for CPPDEFINES on
         # both the Xtensa GCC toolchain and the native Windows host compiler.
         env.Append(CPPDEFINES=[(key, env.StringifyMacro(value))])
+
+for key, (minimum, maximum) in _INT_KEYS.items():
+    value = os.environ.get(key)
+    if value is None:
+        continue
+    try:
+        parsed = int(value, 10)
+    except ValueError as error:
+        raise ValueError(f"{key} must be a base-10 integer, got {value!r}") from error
+    if not minimum <= parsed <= maximum:
+        raise ValueError(f"{key} must be in [{minimum}, {maximum}], got {parsed}")
+    env.Append(CPPDEFINES=[(key, parsed)])
 
 # Arduino-ESP32 3.x ships WiFi and Networking as two bundled framework
 # libraries. WiFiGeneric.h includes "Network.h", but PlatformIO's LDF applies

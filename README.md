@@ -5,8 +5,12 @@ MQTT 5.0/QoS1 接收后端 `fan.setPower` 命令，先 ACK、再写风扇 GPIO�
 `command_result` 和完整的 retained `state` 快照。除 `fan.setPower` 外，不提供其他
 远程控制能力。
 
-**验证边界（请先读）**：2026-12-22 已在本机实际完成 `pio run -e esp32dev` 编译、
-`pio test -e host` 主循环/协议单元测试以及协议 JSON Schema 校验。**没有**烧录或连接
+**Phase 3 启动前准备（模块化重构）**：按职责把原 `src/main.cpp` 拆成
+`include/app/*.h` 声明 + `src/app/*.cpp` 实现；协议与行为未改。`src/main.cpp` 缩为
+17 行，`setup()`/`loop()` 仅调用 `app::App::instance()` 的 `begin()` / `loop()`。
+
+**验证边界（请先读）**：2026-12-22 已在本机实际完成（重构后重新执行）`pio run -e esp32dev` 编译、
+`pio test -e host` 协议/命令状态机单元测试以及协议 JSON Schema 校验。**没有**烧录或连接
 真机，没有在本固件上实测 Wi-Fi 关联、SNTP 校时、真实 MQTT5 broker 握手/PUBACK、
 实际 LWT 或 GPIO 电压。详细数字和未验证项见下文“本地验收记录”与“未验证项与风险”。
 
@@ -15,12 +19,17 @@ MQTT 5.0/QoS1 接收后端 `fan.setPower` 命令，先 ACK、再写风扇 GPIO�
 | 路径 | 内容 |
 | --- | --- |
 | `platformio.ini` | 固定 pioarduino `55.03.313`（Arduino-ESP32 `3.3.13`）；`esp32dev` 与 `host` 两个 env |
-| `src/main.cpp` | 硬件适配：GPIO、Wi-Fi、SNTP、wolfMQTT 5 传输、QoS1 发布/订阅、重连、心跳、收包重组 |
+| `src/main.cpp` | 最小入口（17 行）：`setup()` / `loop()` 仅调用 `app::App::instance().begin()` / `loop()` |
+| `include/app/App.h`、`src/app/App.cpp` | 顶层 `App` 单例：启动顺序、`Topics` / `CommandHandler` 编排、上线握手、心跳、入站命令派发、重连退避 |
+| `include/app/AppConfig.h`、`src/app/AppConfig.cpp` | **集中配置入口**：引脚、Wi-Fi/SNTP、broker host/port、设备 ID、心跳与 MQTT 调优的类型化常量；运行前校验 |
+| `include/app/WifiTime.h`、`src/app/WifiTime.cpp` | Wi-Fi STA 连接、掉线重连与 15 s 踢线，SNTP 请求与校时门禁 |
+| `include/app/MqttTransport.h`、`src/app/MqttTransport.cpp` | wolfMQTT 2.2.0 传输：MQTT 5 CONNECT（含属性/LWT）、QoS1 发布/订阅、收包分片重组与队列、入站 liveness 时间戳 |
+| `include/app/FanControl.h`、`src/app/FanControl.cpp` | 上电安全输出：GPIO26 风扇（仅 `begin()` / `setPower()`）和 GPIO25 蜂鸣器（只拉低，无控制 API）；不碰 GPIO12 |
 | `lib/app_core/src/app/Protocol.{hpp,cpp}` | 主题/ID 规则、可用 host 编译的 JSON envelope 构造器、完整默认状态 |
 | `lib/app_core/src/app/CommandHandler.{hpp,cpp}` | 纯逻辑命令校验、去重/重放、ACK→执行→结果/状态批次生成 |
 | `lib/wolfMQTT/` | 随仓库携带的 wolfMQTT `2.2.0` 源（GPL-3.0-or-later），启用 `WOLFMQTT_V5` |
-| `include/app/app_config.h`、`include/secrets.example.h` | 编译期配置入口与不入库的凭据示例 |
-| `scripts/load_build_config.py` | 从环境变量注入 `APP_*` 字符串；为 PlatformIO LDF 补 Arduino-ESP32 Network include 路径 |
+| `include/secrets.example.h` | 不入库的凭据示例（复制为 `include/secrets.h`）：Wi-Fi/SNTP/MQTT 用户名密码/设备 ID，无真实密钥；broker host/port 在 `include/app/AppConfig.h` |
+| `scripts/load_build_config.py` | 从环境变量注入 `APP_*` 字符串及 `APP_MQTT_PORT` / `APP_HEARTBEAT_INTERVAL_MS` 整数；为 PlatformIO LDF 补 Arduino-ESP32 Network include 路径 |
 | `scripts/validate_outputs.py` | 用 `jsonschema` 将测试生成的载荷对照 `docs/protocol/schemas` 校验 |
 | `test/test_protocol/test_main.cpp` | Unity host 单元测试（不依赖 Arduino/ESP32） |
 | `.gitignore` | 忽略 `.pio/`、`include/secrets.h`、`*.log` 等生成物 |
@@ -56,18 +65,33 @@ python scripts/validate_outputs.py
 
 | 命令 | 结果 | 证据 |
 | --- | --- | --- |
-| `pio run -e esp32dev` | **SUCCESS**，退出码 0，耗时 61.52 s；零 warning/error | `.pio/build-log.txt`；固件 `.pio/build/esp32dev/firmware.bin` |
-| `pio test -e host` | **PASSED**，15/15 用例通过，16.25 s（Unity 2.6.1） | `.pio/host-test-log.txt` |
-| `python scripts/validate_outputs.py` | **OK**：16 条生成载荷通过 5 个协议 schema 校验 | `.pio/validate-outputs-log.txt` |
+| `pio run -e esp32dev` | **SUCCESS**，退出码 0，耗时 47.75 s；零 warning/error | `.pio/build-log.txt`；固件 `.pio/build/esp32dev/firmware.bin` |
+| `pio test -e host` | **PASSED**，15/15 用例通过，7.34 s（Unity 2.6.1） | `.pio/host-test-log.txt` |
+| `python scripts/validate_outputs.py` | **OK**：16 条生成载荷通过 5 个协议 schema 校验（重构后重新执行） | `.pio/validate-outputs-log.txt` |
 
 固件尺寸与内存（PlatformIO 构建输出）：
 
-- RAM：18.3%（59,892 / 327,680 bytes）；Flash：44.1%（578,266 / 1,310,720 bytes）。
-- `firmware.bin`：587,344 bytes；`firmware.factory.bin`（合并镜像）：652,880 bytes。
+- RAM：20.3%（66,492 / 327,680 bytes）；Flash：77.3%（1,012,674 / 1,310,720 bytes）。
+- `firmware.bin`：1,025,472 bytes；`firmware.factory.bin`（合并镜像）：1,091,008 bytes。
 - 实际使用的平台/工具链：pioarduino `esp32dev @ 55.3.313`，
   `framework-arduinoespressif32 @ 3.3.13`，`framework-arduinoespressif32-libs @ 5.5.0`，
   `toolchain-xtensa-esp-elf @ 14.4.0+20261030`，`tool-esptoolpy @ 5.6.0`，
   `ArduinoJson @ 7.4.3`。
+
+另用占位环境变量（`APP_WIFI_SSID=env-override-check`、`APP_MQTT_HOST=192.0.2.10`、
+`APP_MQTT_PORT=1884`、`APP_DEVICE_ID=env-override-check`、`APP_HEARTBEAT_INTERVAL_MS=45000`
+等）做了一次覆盖配置编译：**SUCCESS**，39.17 s，Flash 1,012,738 B；生成的
+`firmware.bin` 中可找到对应占位主机、设备 ID 与用户名（`.pio/env-override-build-log.txt`）。
+随后恢复默认配置重编 **SUCCESS**，40.15 s，尺寸回到上表数值
+（`.pio/final-default-build-log.txt`）；工作区和最终构建产物为默认配置，不含该次测试值。
+
+> **关于 Flash 数字变化**：旧版默认构建在 `APP_WIFI_SSID=""` 下编译，
+> `configurationIsValid()` 被内联常量折叠为 `false`，`fatalConfigurationStop()` 的
+> 无限循环让编译器把 `setup()` 中其后的联网初始化全部当作不可达代码删除（连
+> `WiFi.begin` 都没有链接），所以旧记录的 44.1% 偏小、不代表填入配置后的固件。
+> 现在校验在 `AppConfig.cpp` 独立编译，联网启动路径始终留在固件中。用占位配置编译
+> 重构前提交作对照：Flash 1,008,898 B（77.0%）、RAM 66,452 B（20.3%）；重构后
+> +3,776 B Flash、+40 B RAM，仍在默认分区上限内。两版都未做真机验证。
 
 `.pio/` 是生成物且被 git 忽略；上述日志是工作区本机证据，不是可复现的 CI 记录。
 测试生成的实际 payload 在 `.pio/schema-validation/messages.jsonl`。
@@ -77,45 +101,67 @@ host 测试覆盖：主题与 UUID/messageId 规则；完整默认状态；avail
 完整 state 次序；目标 power 不变也发 state；重复 `messageId` 缓存重放且不二次执行；
 成功后同 `commandId` 新 `messageId` 的重放；拒绝不改状态；GPIO 写失败保持状态并回
 `COMMAND_EXECUTION_FAILED`；ACK 未发出时 `abortPending` 允许重试；最近 32 条缓存上限。
-测试不编译 `src/main.cpp`，因此 **不验证** 真实网络/SDK transport 行为。
+host 测试仅链接 `lib/app_core`，不编译 `src/main.cpp` 或 `src/app/` 适配层，
+因此 **不验证** 真实网络/SDK transport 行为。
 
 `validate_outputs.py` 校验的是 C++ builder/handler 生成的 JSON 样例（availability、
 command_ack、command_result、event、state 五类，共 16 条），不是 ESP32 二进制本身。
 
 ## 配置（凭据不入库）
 
-1. 推荐：复制示例为被 `.gitignore` 忽略的本地头文件，再填入真实值：
+### 改哪里
 
-   ```powershell
-   Copy-Item include\secrets.example.h include\secrets.h
-   # 编辑 include\secrets.h，不要把 include\secrets.h 提交到 git
-   ```
+| 要改什么 | 位置 | 说明 |
+| --- | --- | --- |
+| **本地 LAN 测试的 broker host / port** | `include/app/AppConfig.h` 的 `APP_MQTT_HOST` / `APP_MQTT_PORT` | `APP_MQTT_HOST` 默认 `"192.168.1.10"` 只是占位。DHCP 改了 broker 主机地址后，只改这一行并重新编译烧录。`APP_MQTT_HOST` 写裸主机名或 IPv4，不能带 `mqtt://`、端口或路径（校验会拒绝空白及 `@ ? # :`、斜杠）。 |
+| **未来公网 IP** | 同上 | 计划公网 IP：**43.108.33.215**。示例：`#define APP_MQTT_HOST "43.108.33.215"`，并按公网/端口转发设置 `APP_MQTT_PORT`（默认 1883）。默认值保持本地占位地址，方便未上公网时本地编译。 |
+| Wi-Fi SSID/密码、SNTP 服务器、MQTT 用户名/密码、设备 ID | `include/secrets.h`（不入库）或构建环境 `APP_*` | 见下。 |
+| 引脚、心跳、MQTT 超时/重连调优 | `include/app/AppConfig.h` 的 `kAppConfig` 常量与 `kMqttTuning` | `APP_FAN_GPIO=26`、`APP_BUZZER_GPIO=25`（`static_assert` 固定为已验证引脚且禁止 GPIO12）、`APP_HEARTBEAT_INTERVAL_MS=30000`。 |
 
-2. 或：在构建前设置 `APP_*` 环境变量（由 `scripts/load_build_config.py` 注入，
-   不会回写源码）：
+配置优先级（高→低）：环境变量 `APP_*` → `include/secrets.h` → `AppConfig.h` 默认值。
 
-   ```powershell
-   $env:APP_WIFI_SSID = 'your-ssid'
-   $env:APP_WIFI_PASSWORD = 'your-wifi-password'
-   $env:APP_MQTT_URI = 'mqtt://192.168.1.10:1883'
-   $env:APP_MQTT_USERNAME = 'device-esp32-main'
-   $env:APP_MQTT_PASSWORD = 'your-mqtt-password'
-   pio run -e esp32dev
-   ```
+### 方式一：本地 secrets.h（推荐）
 
-支持的字符串配置：`APP_WIFI_SSID`（必填非空）、`APP_WIFI_PASSWORD`、
-`APP_MQTT_URI`（必填，仅支持明文 `mqtt://HOST`、`mqtt://HOST:PORT`，IPv6 用
-`mqtt://[addr]:port`；默认端口 1883；不支持 `mqtts://`/TLS、路径、查询参数或
-URL 内嵌用户名）、`APP_MQTT_USERNAME`、`APP_MQTT_PASSWORD`（匿名 broker 时两者留空）、
+复制示例为被 `.gitignore` 忽略的本地头文件，再填入真实值：
+
+```powershell
+Copy-Item include\secrets.example.h include\secrets.h
+# 编辑 include\secrets.h，不要把 include\secrets.h 提交到 git
+```
+
+`include/secrets.h` 由 `include/app/AppConfig.h` 通过 `__has_include("secrets.h")`
+自动包含，里面只有凭据示例里的值；**broker host/port 不在此文件，去
+`include/app/AppConfig.h` 改**。
+
+### 方式二：环境变量（优先级最高，不会回写源码）
+
+在构建前设置（由 `scripts/load_build_config.py` 注入；不设置则使用头文件/默认值）：
+
+```powershell
+$env:APP_WIFI_SSID = 'your-ssid'
+$env:APP_WIFI_PASSWORD = 'your-wifi-password'
+$env:APP_MQTT_HOST = '192.168.1.10'   # LAN；以后改公网可设 '43.108.33.215'
+$env:APP_MQTT_PORT = '1883'
+$env:APP_MQTT_USERNAME = 'device-esp32-main'
+$env:APP_MQTT_PASSWORD = 'your-mqtt-password'
+pio run -e esp32dev
+```
+
+支持的字符串环境变量：`APP_WIFI_SSID`（必填非空）、`APP_WIFI_PASSWORD`、
+`APP_MQTT_HOST`（必填非空；默认 `192.168.1.10`；仅裸主机名或 IPv4，明文 TCP，无 TLS）、
+`APP_MQTT_USERNAME`、`APP_MQTT_PASSWORD`（匿名 broker 时两者留空）、
 `APP_DEVICE_ID`（默认 `esp32-main`；3–32 位小写字母/数字/连字符且以字母数字开头，
 需与后端登记一致）、`APP_SNTP_SERVER`（必填非空，默认 `pool.ntp.org`）、
 `APP_FIRMWARE_VERSION`（默认 `0.2.0-p2`）。
 
-`APP_HEARTBEAT_INTERVAL_MS`（默认 30000）、`APP_FAN_GPIO`（26）、`APP_BUZZER_GPIO`
-（25）是 `include/app/app_config.h` 的编译期默认值；没有为此提供环境变量注入。
+整型环境变量：`APP_MQTT_PORT`（默认 1883，范围 1–65535）、
+`APP_HEARTBEAT_INTERVAL_MS`（默认 30000，范围 5000–600000）；脚本按十进制解析，
+越界时直接报构建错误。`APP_FAN_GPIO` / `APP_BUZZER_GPIO` 只在
+`include/app/AppConfig.h` 中定义，由 `static_assert` 固定为 26/25，不提供环境变量覆盖。
+旧版 `APP_MQTT_URI` 已移除，统一改为分别设置 `APP_MQTT_HOST` 与 `APP_MQTT_PORT`。
 
 `deviceId` 决定主题前缀 `smarthome/v1/devices/<deviceId>` 和 MQTT ClientId
-`device-<deviceId>`。若必填配置为空/非法，固件在 `setup()` 中打印配置错误并停在
+`device-<deviceId>`。若必填配置为空/非法，固件在 `App::begin()` 中打印配置错误并停在
 安全循环，不启动 Wi-Fi/MQTT，GPIO 保持 LOW。**`include/secrets.h` 和真实凭据不得入库；
 `secrets.example.h` 只有占位值。**
 
@@ -125,14 +171,14 @@ URL 内嵌用户名）、`APP_MQTT_USERNAME`、`APP_MQTT_PASSWORD`（匿名 brok
 
 | 信号 | GPIO | 有效电平 | 固件行为 |
 | --- | --- | --- | --- |
-| 风扇控制 | GPIO26 | 高 = 开 | `setup()` 最先尽量写 LOW、设 OUTPUT、再锁存 LOW；仅 `fan.setPower` 会改变它 |
+| 风扇控制 | GPIO26 | 高 = 开 | `FanControl::begin()` 最先尽量写 LOW、设 OUTPUT、再锁存 LOW；仅 `fan.setPower` 经 `FanControl::setPower()` 会改变它 |
 | 有源蜂鸣器 | GPIO25 | 高 = 响（原理图注释为 S8050 NPN 驱动） | 启动即写 LOW 并保持，不提供远程蜂鸣器能力 |
 | B3 / strapping | GPIO12 | — | 固件不 `pinMode`、不读写、不初始化 |
 
-`initSafetyOutputs()` 在配置校验和联网之前执行：两个输出先写 LOW 再使能输出锁存，
+`FanControl::begin()` 在配置校验和联网之前执行：两个输出先写 LOW 再使能输出锁存，
 GPIO26 有外部下拉，GPIO25 没有外部下拉故优先拉低。启动默认 `DeviceState.fanPower=false`。
-`setFanPower()` 用 `gpio_set_level` 写 GPIO26，返回非 `ESP_OK` 时结果为 failure，不
-更新 `fanPower`。**上电瞬间的真实毛刺/电平与带载能力未在硬件上测量。**
+`FanControl::setPower()` 用 `gpio_set_level` 写 GPIO26，返回非 `ESP_OK` 时结果为 failure，
+不更新 `fanPower`。**上电瞬间的真实毛刺/电平与带载能力未在硬件上测量。**
 
 **没有实现/驱动**：ambient_light（无 PWM/灯控）、buzzer 响铃、display、mode 切换。
 它们在 `state` 中仅报告 `DEVICE_STATE.md` 的默认安全值，不代表已实现这些外设。
@@ -181,8 +227,8 @@ GPIO26 有外部下拉，GPIO25 没有外部下拉故优先拉低。启动默认
 - 收包：库按 8192-byte RX buffer 回调可能分片，固件按 topic/total_len/buffer_pos 重组；
   超过 4096-byte 协议上限的载荷被丢弃（仍回 PUBACK），空 topic/长度不一致也丢弃。
   入站队列最多 8 条，满时丢最旧一条（不使用 `COMMAND_BUSY`）。所有 inbound PUBLISH 在
-  库回调第一时间刷新本地 `gLastInboundAtMs`（即使 topic 未知或 JSON 无效），并进入日志；
-  当前不基于它改变心跳周期或主动离线。
+  库回调第一时间刷新 `MqttTransport` 的本地 `lastInboundAtMs_` 时间戳（即使 topic 未知
+  或 JSON 无效），并进入日志；当前不基于它改变心跳周期或主动离线。
 - 收到的 `config`/`automation` 不解析、不应用；只记录日志并刷新上述本地入站时间戳。
   仅 `command` 进入 `fan.setPower` 处理。TLS/证书校验、MQTT 用户名密码以外的认证、
   持久化会话、配置/自动化/其他组件控制均不在本阶段实现范围。
@@ -268,7 +314,7 @@ GPIO26 有外部下拉，GPIO25 没有外部下拉故优先拉低。启动默认
 - **无实时网络验证**：未实测 Wi-Fi、DHCP、SNTP 同步与校时后的墙钟；未实测与本项目
   后端/MQTT5 broker 的 CONNECT/CONNACK properties、Clean Start/session expiry、QoS1
   PUBACK、retained `state`、LWT 实际下发、重连/退避、心跳与长稳运行。`src/main.cpp`
-  只通过了交叉编译，未在本机运行。
+  与 `src/app/*.cpp` 只通过了交叉编译，未在本机运行。
 - **库行为未集成测试**：wolfMQTT 2.2.0 是随仓库携带的第三方源码（GPL-3.0-or-later，
   见 `lib/wolfMQTT/LICENSE`、`COPYING`），已启用 `WOLFMQTT_V5` 并实际编译进固件；其
   MQTT5 属性编码、SUBACK/PUBACK 行为和自动 keepalive 仅在源码层核对，未做 broker 环回
