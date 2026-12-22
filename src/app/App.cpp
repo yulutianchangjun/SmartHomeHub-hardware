@@ -43,6 +43,17 @@ std::string inboundMessageId(const std::string& payload) {
   return id != nullptr ? std::string(id) : std::string();
 }
 
+bool deviceStateChanged(const DeviceState& before, const DeviceState& after) {
+  return before.fanPower != after.fanPower ||
+         before.ambientPower != after.ambientPower ||
+         before.ambientBrightness != after.ambientBrightness ||
+         before.ambientRed != after.ambientRed ||
+         before.ambientGreen != after.ambientGreen ||
+         before.ambientBlue != after.ambientBlue ||
+         before.buzzerPower != after.buzzerPower ||
+         before.displayPower != after.displayPower || before.mode != after.mode;
+}
+
 }  // namespace
 
 App& App::instance() {
@@ -73,7 +84,7 @@ void App::begin() {
   Serial.begin(115200);
   delay(150);
   Serial.println();
-  Serial.printf("SmartEnvHub Phase 3 firmware %s\n",
+  Serial.printf("SmartEnvHub Phase 4 firmware %s\n",
                 config_.device.firmwareVersion);
 
   fan_.begin();
@@ -114,6 +125,26 @@ void App::begin() {
       static_cast<unsigned long>(runtimeConfig_.heartbeatIntervalMs),
       restored ? "NVS" : "defaults");
 
+  AutomationSnapshot restoredAutomation;
+  const bool automationRestored = automationStore_.load(
+      restoredAutomation, kFanOnlyAutomationCapabilities);
+  if (!automationRestored) {
+    restoredAutomation = AutomationSnapshot{};
+  }
+  automationExecutor_.reset(new DeviceActionExecutor(
+      state_, [this](bool power) { return fan_.setPower(power); }));
+  automationController_.reset(new AutomationController(
+      restoredAutomation, kFanOnlyAutomationCapabilities,
+      [this](const AutomationSnapshot& snapshot, const std::string& payload) {
+        return automationStore_.save(snapshot, payload);
+      }));
+  Serial.printf(
+      "[automation] local engine ready: automationVersion=%lld rules=%u "
+      "capabilities=fan.setPower (%s)\n",
+      static_cast<long long>(restoredAutomation.automationVersion),
+      static_cast<unsigned>(restoredAutomation.rules.size()),
+      automationRestored ? "NVS" : "defaults");
+
   topics_.reset(new Topics(config_.device.id));
   clientId_ = topics_->clientId();
   topicCommand_ = topics_->command();
@@ -153,6 +184,9 @@ void App::loop() {
     if (net.linkLost) {
       backoffMs_ = config_.mqttTuning.reconnectInitialMs;
     }
+    // DEVICE automation is local: sampling and rule evaluation continue
+    // without Wi-Fi/MQTT. Online-only publishing is skipped by serviceTelemetry.
+    serviceTelemetry(tick);
     delay(5);
     return;
   }
@@ -161,6 +195,7 @@ void App::loop() {
     nextMqttAttemptMs_ = tick;
   }
   if (!net.timeSynced) {
+    serviceTelemetry(tick);
     delay(5);
     return;
   }
@@ -181,6 +216,7 @@ void App::loop() {
     }
   }
 
+  serviceTelemetry(millis());
   delay(5);
 }
 
@@ -274,9 +310,10 @@ bool App::processInbound(const MqttTransport::Inbound& inbound) {
   if (inbound.topic == topicConfig_) {
     return handleConfigMessage(inbound.payload);
   }
+  if (inbound.topic == topicAutomation_) {
+    return handleAutomationMessage(inbound.payload);
+  }
   if (inbound.topic != topicCommand_) {
-    // Automation remains subscribed for liveness only; no remote outbound
-    // automation capability is implemented in this firmware phase.
     Serial.printf(
         "[rx] non-command topic (%s, %u bytes) ignored after liveness refresh\n",
         inbound.topic.c_str(),
@@ -375,6 +412,93 @@ bool App::handleConfigMessage(const std::string& payload) {
   return publishMessage(PublishChannel::Event, event);
 }
 
+// Applies a retained DEVICE-engine snapshot. The controller only swaps the
+// snapshot after validation and NVS persistence succeed; this method then
+// emits automation_applied (top-level correlationId = inbound messageId) and
+// any automation_executed events produced by immediate cached evaluation.
+bool App::handleAutomationMessage(const std::string& payload) {
+  if (!automationController_ || !automationExecutor_) {
+    return true;
+  }
+  const DeviceState stateBefore = state_;
+  const AutomationDecision decision = automationController_->accept(
+      payload, millis(),
+      [this](const AutomationAction& action) {
+        return automationExecutor_->execute(action);
+      });
+  if (!decision.acknowledge) {
+    Serial.printf(
+        "[automation] ignored (%u bytes): invalid envelope, wrong type or "
+        "missing messageId/automationVersion\n",
+        static_cast<unsigned>(payload.size()));
+    return true;
+  }
+
+  if (decision.success && decision.changed) {
+    Serial.printf(
+        "[automation] applied automationVersion=%lld rules=%u and reset "
+        "runtime\n",
+        static_cast<long long>(decision.reportedVersion),
+        static_cast<unsigned>(automationController_->snapshot().rules.size()));
+  } else if (decision.success) {
+    Serial.printf(
+        "[automation] duplicate/older snapshot acknowledged; "
+        "automationVersion=%lld unchanged (no reset, no replay)\n",
+        static_cast<long long>(decision.reportedVersion));
+  } else {
+    Serial.printf(
+        "[automation] apply failed (%s): %s; keeping automationVersion=%lld\n",
+        decision.errorCode.c_str(), decision.errorMessage.c_str(),
+        static_cast<long long>(automationController_->snapshot().automationVersion));
+  }
+
+  const std::string applied = buildAutomationAppliedJson(
+      nextMessageId(), decision.messageId, nowMs(), decision.reportedVersion,
+      decision.success, decision.errorMessage);
+  if (!publishMessage(PublishChannel::Event, applied)) {
+    return false;
+  }
+  if (!decision.success || !decision.changed) {
+    return true;
+  }
+
+  if (!publishAutomationOutcomes(decision.outcomes)) {
+    return false;
+  }
+  if (deviceStateChanged(stateBefore, state_)) {
+    const std::string state =
+        buildStateJson(nextMessageId(), nowMs(), state_);
+    if (!publishMessage(PublishChannel::State, state)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool App::publishAutomationOutcomes(
+    const std::vector<AutomationOutcome>& outcomes) {
+  if (!online_) {
+    return true;
+  }
+  for (const AutomationOutcome& outcome : outcomes) {
+    const std::string event = buildAutomationExecutedJson(
+        nextMessageId(), nowMs(), outcome.ruleId, outcome.ruleVersion,
+        outcome.edge, outcome.success, outcome.errorCode,
+        outcome.errorMessage);
+    if (!publishMessage(PublishChannel::Event, event)) {
+      return false;
+    }
+    Serial.printf(
+        "[automation] rule=%s v%lld edge=%s success=%s%s%s\n",
+        outcome.ruleId.c_str(), static_cast<long long>(outcome.ruleVersion),
+        outcome.edge == AutomationEdge::Activated ? "activated" : "deactivated",
+        outcome.success ? "true" : "false",
+        outcome.success ? "" : " error=",
+        outcome.success ? "" : outcome.errorCode.c_str());
+  }
+  return true;
+}
+
 bool App::drainInboundQueue() {
   MqttTransport::Inbound inbound;
   std::size_t processed = 0;
@@ -398,9 +522,9 @@ bool App::serviceHeartbeatIfDue(uint32_t tick) {
   return publishMessage(PublishChannel::Event, heartbeat);
 }
 
-// Telemetry runs only from the online loop (Wi-Fi + SNTP + MQTT connected).
-// One sample is in flight at a time; there is no buffering or catch-up of old
-// telemetry after an outage. Sensor faults are events, rate-limited per metric.
+// Local sampling and DEVICE automation run regardless of connectivity. One
+// sample is in flight at a time; telemetry/sensor_fault events are published
+// only in an online session, with no buffering or catch-up after an outage.
 bool App::serviceTelemetry(uint32_t tick) {
   if (!telemetryScheduler_) {
     return true;
@@ -418,6 +542,20 @@ bool App::serviceTelemetry(uint32_t tick) {
     return true;
   }
   telemetryInFlight_ = false;
+
+  // Local automation consumes the fresh snapshot even while offline. Invalid
+  // readings are ignored by the controller, leaving runtime state unchanged.
+  const DeviceState stateBefore = state_;
+  std::vector<AutomationOutcome> outcomes;
+  if (automationController_) {
+    outcomes = automationController_->onSample(
+        snapshot, tick, [this](const AutomationAction& action) {
+          return automationExecutor_->execute(action);
+        });
+  }
+  if (!online_) {
+    return true;
+  }
 
   const std::string telemetry =
       buildTelemetryJson(nextMessageId(), nowMs(), snapshot);
@@ -438,6 +576,17 @@ bool App::serviceTelemetry(uint32_t tick) {
       return false;
     }
     sensorFaultLimiter_.mark(metric, tick);
+  }
+
+  if (!publishAutomationOutcomes(outcomes)) {
+    return false;
+  }
+  if (deviceStateChanged(stateBefore, state_)) {
+    const std::string state =
+        buildStateJson(nextMessageId(), nowMs(), state_);
+    if (!publishMessage(PublishChannel::State, state)) {
+      return false;
+    }
   }
   return true;
 }

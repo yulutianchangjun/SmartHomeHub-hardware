@@ -1,18 +1,19 @@
-# SmartEnvHub Phase 3 — ESP32 环境遥测与运行配置
+# SmartEnvHub Phase 4 — ESP32 本地自动化引擎（保留 Phase 3 遥测与运行配置）
 
-本目录是 Phase 3 的 ESP32（`esp32dev`，Arduino framework）固件。在保留 Phase 2
-风扇安全控制闭环（Wi-Fi + SNTP + MQTT 5.0/QoS1，先 ACK、再写 GPIO26、再发送
-`command_result` 与完整 retained `state`）的基础上，新增 AHT20/BMP280/GY-302
-环境采样、LD2410C OUT 布尔存在检测、`telemetry` 周期上报，以及 retained `config`
-的版本门禁、`config_applied` 回执和 NVS 持久化。仍无除 `fan.setPower` 外的远程
-控制能力。
+本目录是 Phase 4 的 ESP32（`esp32dev`，Arduino framework）固件。在保留 Phase 2
+风扇安全控制闭环与 Phase 3 环境采样、`telemetry`、retained `config` 的基础上，新增
+retained `automation` 快照的严格校验、版本门禁、NVS 持久化与 DEVICE 本地规则引擎：
+仅在新有效采样上按 `priority ASC, ruleId ASC` 评估，支持迟滞、活跃边沿、冷却、
+能力白名单及 `automation_applied` / `automation_executed` 事件。当前固件**实际可执行**
+的本地动作只有 `fan.setPower`（复用 `FanControl` 与 `DeviceState`）；其余五个动作已完成
+协议白名单解析与能力校验，但对应执行器未启用。仍无除 `fan.setPower` 外的远程控制能力。
 
 模块化结构保持 Phase 2 的拆分：`src/main.cpp` 仍为 19 行，`setup()`/`loop()` 仅调用
-`app::App::instance()` 的 `begin()` / `loop()`；Phase 3 的纯逻辑放在 `lib/app_core`
-并新增 15 个 host Unity 用例（总计 30 个）。
+`app::App::instance()` 的 `begin()` / `loop()`；纯逻辑放在 `lib/app_core`，host Unity
+用例共 45 个（Phase 2: 15、Phase 3: 15、Phase 4: 15）。
 
-**验证边界（请先读）**：2026-12-22 已在本机实际完成 Phase 3 的 `pio run -e esp32dev`
-编译、`pio test -e host` 单元测试（30/30）以及 21 条生成载荷的 JSON Schema 校验。
+**验证边界（请先读）**：2026-12-22 已在本机实际完成 Phase 4 的 `pio run -e esp32dev`
+编译、`pio test -e host` 单元测试（45/45）以及 26 条生成载荷的 JSON Schema 校验。
 **没有**烧录或连接真机：未实测 Wi-Fi 关联、SNTP 校时、真实 MQTT5 broker 握手/PUBACK、
 LWT、GPIO 电压，也**未实测**任何 I²C 传感器读数、I²C 地址扫描结果、LD2410C OUT
 电平/极性或 NVS 断电恢复。详细数字和未验证项见下文。
@@ -23,22 +24,25 @@ LWT、GPIO 电压，也**未实测**任何 I²C 传感器读数、I²C 地址扫
 | --- | --- |
 | `platformio.ini` | 固定 pioarduino `55.03.313`（Arduino-ESP32 `3.3.13`）；`esp32dev` 与 `host` 两个 env |
 | `src/main.cpp` | 最小入口（19 行）：`setup()` / `loop()` 仅调用 `app::App::instance().begin()` / `loop()` |
-| `include/app/App.h`、`src/app/App.cpp` | 顶层 `App` 单例：启动顺序、`Topics` / `CommandHandler` 编排、上线握手、心跳、入站命令/配置派发、遥测与故障事件调度、重连退避 |
+| `include/app/App.h`、`src/app/App.cpp` | 顶层 `App` 单例：启动顺序、`Topics` / `CommandHandler` / `AutomationController` 编排、上线握手、心跳、入站命令/配置/自动化快照派发、本地规则评估、遥测与事件调度、重连退避 |
 | `include/app/AppConfig.h`、`src/app/AppConfig.cpp` | **集中配置入口**：风扇/蜂鸣器引脚、Phase 3 I²C/存在检测引脚与地址、Wi-Fi/SNTP、broker host/port、设备 ID、心跳与 MQTT 调优的类型化常量；运行前校验 |
 | `include/app/WifiTime.h`、`src/app/WifiTime.cpp` | Wi-Fi STA 连接、掉线重连与 15 s 踢线，SNTP 请求与校时门禁 |
 | `include/app/MqttTransport.h`、`src/app/MqttTransport.cpp` | wolfMQTT 2.2.0 传输：MQTT 5 CONNECT（含属性/LWT）、QoS1 发布/订阅、收包分片重组与队列、入站 liveness 时间戳 |
 | `include/app/FanControl.h`、`src/app/FanControl.cpp` | 上电安全输出：GPIO26 风扇（仅 `begin()` / `setPower()`）和 GPIO25 蜂鸣器（只拉低，无控制 API）；不碰 GPIO12 |
 | `include/app/SensorHub.h`、`src/app/SensorHub.cpp` | ESP32 传感器适配层：共享 I²C 初始化/扫描、AHT20/BMP280/BH1750 寄存器时序与状态机、LD2410C OUT（仅 GPIO27 布尔输入）；失败只失效对应 metric |
 | `include/app/ConfigStore.h`、`src/app/ConfigStore.cpp` | Arduino `Preferences` NVS：仅保存 appliedVersion + 两个间隔，带 magic/layout/CRC32 与回读校验；损坏或缺失回退默认值 |
+| `include/app/AutomationStore.h`、`src/app/AutomationStore.cpp` | Arduino `Preferences` NVS：持久化已应用 automation 原始快照与 automationVersion（独立键，带 magic/layout/载荷+头部 CRC32），重启后重新严格校验并按当前能力恢复 |
 | `lib/app_core/src/app/Protocol.{hpp,cpp}` | 主题/ID 规则、可用 host 编译的 JSON envelope 构造器、完整默认状态 |
 | `lib/app_core/src/app/CommandHandler.{hpp,cpp}` | 纯逻辑命令校验、去重/重放、ACK→执行→结果/状态批次生成 |
 | `lib/app_core/src/app/Telemetry.{hpp,cpp}` | host 可测的 5 metric 快照/范围校验、`telemetry`、`sensor_fault`、`config_applied` 构造器 |
 | `lib/app_core/src/app/SensorMath.{hpp,cpp}` | AHT20 CRC-8/帧解码、BMP280 calibration/压力 Bosch 补偿、BH1750 转换等转换纯函数 |
 | `lib/app_core/src/app/ConfigController.{hpp,cpp}` | 严格解析 config、版本门禁（仅严格更大版本应用）、校验/持久化失败语义与 `ConfigDecision` |
 | `lib/app_core/src/app/TelemetryRuntime.{hpp,cpp}` | wrap-safe 遥测调度（无补发）与每 metric 30 s `sensor_fault` 限流 |
+| `lib/app_core/src/app/Automation.{hpp,cpp}` | host 可测 DEVICE 自动化引擎：严格快照解析、能力/动作白名单、版本门禁、优先级排序、迟滞边沿、冷却、规则运行态、`DeviceActionExecutor`（仅 fan 执行器接入）及两个 automation event 构造器 |
 | `lib/wolfMQTT/` | 随仓库携带的 wolfMQTT `2.2.0` 源（GPL-3.0-or-later），启用 `WOLFMQTT_V5` |
 | `include/secrets.example.h` | 不入库的凭据示例（复制为 `include/secrets.h`）：Wi-Fi/SNTP/MQTT 用户名密码/设备 ID，无真实密钥；broker host/port、传感器引脚/地址在 `include/app/AppConfig.h` |
 | `test/test_phase3/test_main.cpp` | Phase 3 新增 15 个 Unity host 用例：转换/补偿、invalid 读数、payload schema 形状、调度/限流、config 版本语义 |
+| `test/test_phase4/test_main.cpp` | Phase 4 新增 15 个 Unity host 用例：快照校验/版本语义/操作符迟滞/冷却/排序/部分失败/模式重建/离线本地评估/事件形状等 |
 | `scripts/load_build_config.py` | 从环境变量注入 `APP_*` 字符串及 `APP_MQTT_PORT` / `APP_HEARTBEAT_INTERVAL_MS` 整数；为 PlatformIO LDF 补 Arduino-ESP32 Network include 路径 |
 | `scripts/validate_outputs.py` | 用 `jsonschema` 校验 `.pio/schema-validation/*.jsonl` 中所有测试生成的载荷（也可显式传文件） |
 | `test/test_protocol/test_main.cpp` | Phase 2 Unity host 单元测试（15 个，不依赖 Arduino/ESP32；保持全部通过） |
@@ -71,42 +75,40 @@ python scripts/validate_outputs.py
 自带的 `libraries/Network/src` 加入 include 路径，以解决 `WiFiGeneric.h` 引用
 `Network.h` 但 `Networking` 库不在 WiFi 编译依赖图中的问题。
 
-### 本地验收记录（2026-12-22，Windows，Phase 3，仅编译与 host 测试）
+### 本地验收记录（2026-12-22，Windows，Phase 4，仅编译与 host 测试）
 
 | 命令 | 结果 | 证据 |
 | --- | --- | --- |
-| `pio run -e esp32dev` | **SUCCESS**，退出码 0，耗时 43.96 s；零 warning/error | `.pio/build-log.txt`；固件 `.pio/build/esp32dev/firmware.bin` |
-| `pio test -e host` | **PASSED**：30/30 用例通过（`test_phase3` 15 个 4.006 s，`test_protocol` 15 个 3.602 s；总计 7.608 s，Unity 2.6.1） | `.pio/host-test-log.txt` |
-| `python scripts/validate_outputs.py` | **OK**：21 条生成载荷通过 6 个协议 schema 校验（availability=2, command_ack=6, command_result=4, event=5, state=2, telemetry=2） | `.pio/validate-outputs-log.txt` |
-
-整理完 `src/main.cpp` 的入口注释后，又以同一镜像做了一次最终增量构建确认：
-**SUCCESS**（21.28 s，RAM/Flash 仍为 68,428 / 1,070,222 bytes）。
+| `pio run -e esp32dev` | **SUCCESS**，退出码 0，耗时 28.28 s；无 warning/error | `.pio/phase4-esp32-build.log`（已复制为 `.pio/build-log.txt`）；固件 `.pio/build/esp32dev/firmware.bin` |
+| `pio test -e host` | **PASSED**：45/45 用例通过（`test_protocol` 15 个 2.622 s，`test_phase3` 15 个 2.646 s，`test_phase4` 15 个 4.271 s；总计 9.540 s） | `.pio/phase4-host-test.log`（已复制为 `.pio/host-test-log.txt`） |
+| `python scripts/validate_outputs.py` | **OK**：26 条生成载荷通过 7 个协议 schema 校验（automation=1, availability=2, command_ack=6, command_result=4, event=9, state=2, telemetry=2） | `.pio/phase4-schema-validation.log`（已复制为 `.pio/validate-outputs-log.txt`） |
 
 固件尺寸与内存（PlatformIO 构建输出）：
 
-- RAM：20.9%（68,428 / 327,680 bytes）；Flash：81.7%（1,070,222 / 1,310,720 bytes）。
-- `firmware.bin`：1,085,056 bytes；`firmware.factory.bin`（合并镜像）：1,150,592 bytes。
+- RAM：20.9%（68,436 / 327,680 bytes）；Flash：83.9%（1,099,186 / 1,310,720 bytes）。
+- `firmware.bin`：1,115,264 bytes；`firmware.factory.bin`（合并镜像）：1,180,800 bytes。
 - 实际使用的平台/工具链：pioarduino `esp32dev @ 55.3.313`，
   `framework-arduinoespressif32 @ 3.3.13`，`framework-arduinoespressif32-libs @ 5.5.0`，
   `toolchain-xtensa-esp-elf @ 14.4.0+20261030`，`tool-esptoolpy @ 5.6.0`，
   `ArduinoJson @ 7.4.3`。
 
-**本轮 Phase 3 未重新执行环境变量覆盖构建**（此前 Phase 2 的覆盖验证记录见 git 历史）；
-本轮只验证了默认配置的 `pio run -e esp32dev` 与 `pio test -e host`。`APP_*` 注入机制
-本轮未改动，但新增的运行时 config/NVS 与传感器路径没有用环境变量覆盖配置编译过。
+**本轮 Phase 4 未重新执行环境变量覆盖构建**（Phase 2 的覆盖验证记录见 git 历史）；
+本轮只验证了默认配置的 `pio run -e esp32dev` 与 `pio test -e host`。本轮没有改动
+`APP_*` 注入脚本，新增的 automation/NVS 路径没有用环境变量覆盖配置编译过。
 最终构建产物是默认配置（`APP_WIFI_SSID=""`），不含任何测试凭据。
 
-> **关于 Flash 数字变化**：Phase 2 重构后默认构建为 Flash 1,012,674 B（77.3%）/
-> RAM 66,492 B（20.3%）。Phase 3 默认构建为 1,070,222 B / 68,428 B，即 +57,548 B
-> Flash、+1,936 B RAM；增长来自共享 I²C（Wire）、Preferences NVS、ArduinoJson
-> config/telemetry 与新增 host-test 纯逻辑等。仍远低于 `esp32dev` 默认分区上限，
-> 但同样只经过交叉编译，未做真机验证。
+> **关于 Flash 数字变化**：Phase 3 默认构建为 Flash 1,070,222 B（81.7%）/
+> RAM 68,428 B（20.9%）。Phase 4 默认构建为 1,099,186 B（83.9%）/ 68,436 B，
+> 即 +28,964 B Flash、+8 B RAM；增长来自 automation 严格解析/规则引擎及
+> `Preferences` 快照存储代码。仍低于 `esp32dev` 默认分区上限，但只经过交叉编译，
+> 未做真机验证。
 
 `.pio/` 是生成物且被 git 忽略；上述日志是工作区本机证据，不是可复现的 CI 记录。
-规范化日志为 `.pio/build-log.txt`、`.pio/host-test-log.txt`、
-`.pio/validate-outputs-log.txt`。测试生成的实际 payload 在
-`.pio/schema-validation/messages.jsonl` 与 `.pio/schema-validation/phase3.jsonl`
-（后者含 2 条 telemetry、2 条 config_applied、1 条 sensor_fault 样例）。
+规范化日志（本轮由同名 `phase4-*` 日志复制）为 `.pio/build-log.txt`、
+`.pio/host-test-log.txt`、`.pio/validate-outputs-log.txt`。测试生成的实际 payload 在
+`.pio/schema-validation/messages.jsonl`、`phase3.jsonl`（2 条 telemetry、2 条
+config_applied、1 条 sensor_fault）与 `phase4.jsonl`（1 条 automation、2 条
+automation_applied、2 条 automation_executed）。
 
 Phase 2 的 15 个用例继续全部通过：主题与 UUID/messageId 规则、完整默认状态、
 availability/LWT 与上线快照、ACK/result/event 形状、合法/过期/参数错误/不支持命令、
@@ -123,12 +125,23 @@ invalid；`sensor_fault` 码/消息规范化与限流；`config_applied` 成功/
 `CONFIG_APPLY_FAILED` 并保留旧值、NVS 写失败不提交、应用失败恢复版本号回退）；
 遥测调度不补发、wrap-safe；限流窗口、读操作无副作用、reset。
 
+Phase 4 新增 15 个用例（`test/test_phase4/test_main.cpp`）：快照解析全部六种动作及
+`priority ASC, ruleId ASC` 排序；字段/动作/迟滞/规则数（>16）/重复 ruleId/能力限制
+拒绝；更高版本持久化并重置后立即用缓存评估、同级/旧级幂等；校验或持久化失败保留
+旧快照与运行态；不可关联的损坏信封忽略；gt/gte/lt/lte 边界与迟滞、eq/ne、presence；
+invalid/缺失 metric 不改运行态；cooldown 抑制边沿动作与事件但不阻止 active 改变、
+不补发、action 失败也消耗冷却、缺失 onFalse 不消耗冷却；priority/ruleId 顺序与
+后写覆盖、部分失败继续余下动作；mode 及立即评估、新快照在 manual 下只接收不评估、
+manual→automatic 重建并评估最新缓存、同模式不重置；真实 fan 执行器与失败语义；
+`automation_applied`/`automation_executed` 的 correlationId、severity、error 形状。
+
 host 测试仅链接 `lib/app_core`，不编译 `src/main.cpp` 或 `src/app/` 适配层，
 因此 **不验证** 真实网络/SDK transport、ESP32 Wire/Preferences 适配层行为。
 
 `validate_outputs.py` 校验的是 C++ builder 生成的 JSON 样例（availability、
-command_ack、command_result、event、state、telemetry 六类，共 21 条：旧 16 条 +
-新增 5 条），不是 ESP32 二进制本身。运行后生成的 JSONL 不依赖 ESP32 真机。
+command_ack、command_result、event、state、telemetry、automation 七类，共 26 条：
+Phase 2/3 的 21 条 + Phase 4 新增 5 条），不是 ESP32 二进制本身。运行后生成的
+JSONL 不依赖 ESP32 真机。
 
 ## 配置（凭据不入库）
 
@@ -177,7 +190,7 @@ pio run -e esp32dev
 `APP_MQTT_USERNAME`、`APP_MQTT_PASSWORD`（匿名 broker 时两者留空）、
 `APP_DEVICE_ID`（默认 `esp32-main`；3–32 位小写字母/数字/连字符且以字母数字开头，
 需与后端登记一致）、`APP_SNTP_SERVER`（必填非空，默认 `pool.ntp.org`）、
-`APP_FIRMWARE_VERSION`（默认 `0.3.0-p3`）。
+`APP_FIRMWARE_VERSION`（默认 `0.4.0-p4`）。
 
 整型环境变量：`APP_MQTT_PORT`（默认 1883，范围 1–65535）、
 `APP_HEARTBEAT_INTERVAL_MS`（默认 30000，范围 5000–600000）；脚本按十进制解析，
@@ -296,8 +309,96 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
   状态/命令去重缓存。启动时若记录缺失、损坏或校验失败，回退到默认
   `appliedVersion=0`、`telemetryIntervalMs=5000`、`heartbeatIntervalMs=APP_HEARTBEAT_INTERVAL_MS`
   （默认 30000）。**NVS 真机掉电恢复未验证。**
-- `automation` 仍只订阅/参与 liveness，不解析、不执行。除 `fan.setPower` 与上述
-  config 应用外无新增远程控制，也不发布任何未定义协议主题。
+- `automation` 已纳入 DEVICE 本地自动化引擎（见下一节）。除 `fan.setPower`、config
+  应用与本地规则触发的 fan 动作外无新增远程控制，也不发布任何未定义协议主题。
+
+## Phase 4：DEVICE 本地自动化（仅编译与 host 测试）
+
+### 输入、版本门禁与 NVS
+
+- 订阅主题 `smarthome/v1/devices/<deviceId>/automation`（QoS1，retained 由 broker
+  保留）。只接受 `source="backend"`、`type="automation"`、`schemaVersion="1.0"` 的
+  envelope，并校验合法 `messageId`/`timestamp` 与 `data.automationVersion`、`rules`。
+  完整快照校验包括：规则数 `≤16`、ruleId 合法且不重复、字段类型/未知字段拒绝、
+  指标和操作符合法、迟滞约束（`eq`/`ne` 的非零迟滞拒绝；`presence` 只允许 `eq`/`ne`
+  且无迟滞）、动作白名单与参数形状、动作能力掩码。通过后按
+  `priority ASC, ruleId ASC` 排序保存。
+- 动作白名单为六种：`fan.setPower`、`ambient_light.setPower`、
+  `ambient_light.setBrightness`、`ambient_light.setColor`、`buzzer.setPower`、
+  `display.setPower`。**本固件当前只启用 `fan.setPower`**
+  （`kFanOnlyAutomationCapabilities`）；其余五种只在解析器里按协议校验，不启用不代表
+  能执行。收到需要这些未启用能力的规则时整份快照失败为
+  `AUTOMATION_APPLY_FAILED`，不会部分应用。
+- 参数形状：布尔动作 `{"value":true|false}`；亮度 `value` 整数 0–100；
+  `setColor` 为嵌套 `{"value":{"r":0..255,"g":0..255,"b":0..255}}`。注意文档
+  `AUTOMATION_PROTOCOL.md` 正文表格写亮度 1–100，而其引用的 `command.schema.json`
+  中 `paramsBrightness` 为 0–100；本实现采用 JSON Schema 的 0–100，并在此记录差异。
+- 版本语义（attempt 的 `acknowledge` 需能从入站信封可靠提取 `messageId` 和
+  `automationVersion`，否则按协议忽略、不算可回执快照）：
+  - `candidate > applied`：完整校验与能力检查；仅当 NVS 持久化成功并回读一致后，
+    才以新快照替换、`automationVersion` 追平到新版本并重置全部规则运行态；automatic
+    模式下立即用当前有效采样缓存评估（评估产生的动作/事件见下）。随后回
+    `automation_applied success=true`。校验失败或持久化失败：保留旧快照、旧版本、
+    旧运行态，回 `automation_applied success=false`，`error.code="AUTOMATION_APPLY_FAILED"`；
+    失败回执里的 `automationVersion` 为尝试但未生效的候选版本（无法取得合法候选时用
+    当前已应用版本，最低为 1）。
+  - `candidate == applied` 或 `candidate < applied`：幂等回
+    `automation_applied success=true`，`automationVersion` 为当前已应用版本；**不重置
+    运行态、不重放、不写 NVS、不回退**。
+- `automation_applied` 发到 `event` 主题（不 retain，QoS1），顶层
+  `correlationId` **等于入站 automation 消息的 `messageId`**；data 含
+  `eventType="automation_applied"`、`severity`（成功 INFO，失败 ERROR）、
+  `automationVersion`、`success`；只有失败才带
+  `error={"code":"AUTOMATION_APPLY_FAILED","message":"..."}`，成功省略 error。
+- **NVS 持久化**（`AutomationStore`，Arduino `Preferences`）：命名空间 `smartenv`，
+  独立键 `automation_cfg`；存储已应用快照的原始 JSON 正文（上限 4096 字节）及
+  `automationVersion`。二进制记录含 magic `0x53454134`、layoutVersion 1、payload
+  长度、header CRC32 与 payload CRC32；写入后回读比对并校验 CRC。启动时只有在长度、
+  magic/layout、CRC、再次严格解析且 `automationVersion` 一致时才恢复该快照（按当前
+  能力重新校验）；记录缺失、损坏、超限或不再满足能力时视为未持久化，恢复为空快照
+  `automationVersion=0`。这只持久化 automation 快照；规则 `active`、冷却计时、
+  上一次触发时间、`mode` 等运行态不持久化。**NVS 真机写入/掉电恢复未验证。**
+
+### 评估、边沿、冷却与动作执行
+
+- 只在收到新的 `valid=true` 遥测读数时评估对该 metric 的规则；invalid 或缺失的
+  metric 不评估也不清除既有 `active`。自动模式下，有效读数会进入最新有效采样缓存；
+  新快照应用或 manual→automatic 时用该缓存立即评估（不是旧遥测重新上报）。
+- 数值操作符与迟滞：
+  - `gt`: 进入 `value > threshold`，保持 `value > threshold - hysteresis`；
+  - `gte`: 进入 `value >= threshold`，保持 `value >= threshold - hysteresis`；
+  - `lt`: 进入 `value < threshold`，保持 `value < threshold + hysteresis`；
+  - `lte`: 进入 `value <= threshold`，保持 `value <= threshold + hysteresis`；
+  - `eq`/`ne`: 等于/不等于阈值，迟滞必须为 0；`presence` 只允许 `eq`/`ne` 布尔值。
+  只有规则 `active` 状态发生边沿变化才产生动作与事件；同一采样中多条规则按
+  `priority ASC, ruleId ASC` 顺序执行，后者可以覆盖前者写入的本地状态。
+- 一次边沿执行该规则的 `onTrue`（或 `onFalse`）全部动作，按数组顺序执行；某个动作
+  失败仍继续后续动作，仅当全部成功时 `success=true`；失败/不支持的动作返回
+  `COMMAND_EXECUTION_FAILED` 及可读 message，但不会撤销前面已经成功的动作。
+  每条边沿发送一条 `automation_executed` event（`severity` 为 INFO/ERROR，
+  `ruleId`、`ruleVersion`、`edge="activated"|"deactivated"`、`success`，失败带
+  `error{code,message}`）；它**没有**顶层 `correlationId`，发出后不清除 active。
+  缺失或空 `onFalse` 只改变 active，不产生动作/事件、不耗冷却。
+- 冷却：`cooldownMs` 只抑制动作/事件，不阻止 active 改变；被冷却抑制的边沿在冷却
+  结束后**不补发**。规则第一次边沿允许触发；每次实际尝试调度边沿动作时，无论动作
+  成功或失败，都记录 `lastTriggeredAt` 并消耗冷却。冷却窗口采用无符号毫秒差
+  wrap-safe 比较。
+- `mode`：`manual` 仍更新最新有效采样缓存、仍接收并持久化更高版本快照，但不评估规则；
+  `automatic` 下有效采样才评估。同模式 `setMode` 是 no-op，不重置；manual→automatic
+  会重置全部规则运行态并立即用当前有效缓存评估；新快照无论如何都重置全部运行态。
+  `AutomationController` 的该模式逻辑由 host 单测覆盖，但**当前固件没有暴露切换
+  mode 的远程命令/入口**，所以 ESP32 运行时实际一直处于默认 automatic；不要据此
+  宣称手动模式已在设备上可切换。
+- 动作执行不经过 MQTT `command/ack/result`，也不写 `CommandHandler` 去重缓存：
+  `DeviceActionExecutor` 直接写 `DeviceState.fanPower` 并调用与命令路径相同的
+  `FanControl::setPower()`（GPIO26）；成功后若有状态改变，由 App 发布完整 retained
+  `state`。`ambient_light`、`buzzer`、`display` 没有真实执行器，不能假称已控制。
+- 采样与本地自动化**不依赖 MQTT 在线**：离线时仍按遥测调度采样并执行 automatic 规则
+  （只写本地 GPIO/state）；离线期间不发布 `automation_executed`/state，也不排队到重连
+  补发（重连上线时现有流程会发 retained 最新 `state`）。上线时由 MQTT `automation`
+  入站消息触发的 `handleAutomationMessage` 会发 `automation_applied`，若 immediate
+  evaluation 产生动作则接着发 `automation_executed`（有新状态变化时再发 state）。
+  没有真实 broker/真机时序验证。
 
 ## 协议实现
 
@@ -313,7 +414,7 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
 | `command/result` | 否 | `command_result`：终端成功或失败结果 |
 | `state` | **是** | 完整 `state` 快照 |
 | `availability` | **是** | `availability`：`online` + `reason` |
-| `event` | 否 | `device_boot`（每次启动一次）、`heartbeat`（默认每 30 s，可被运行时配置改）、`sensor_fault`、`config_applied` |
+| `event` | 否 | `device_boot`（每次启动一次）、`heartbeat`（默认每 30 s，可被运行时配置改）、`sensor_fault`、`config_applied`、`automation_applied`、`automation_executed` |
 | `telemetry/environment` | 否 | `telemetry`：5 个环境 metric（见 Phase 3 章节；默认每 5 s） |
 
 只有 `state` 与 `availability` 被标为 retained；telemetry 与 event 不 retained；
@@ -350,10 +451,12 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
   库回调第一时间刷新 `MqttTransport` 的本地 `lastInboundAtMs_` 时间戳（即使 topic 未知
   或 JSON 无效），并进入日志；当前不基于它改变心跳周期或主动离线。
 - 收到的 `config` 进入 `App::handleConfigMessage()` → `ConfigController::accept()`
-  （版本门禁/持久化/`config_applied`，详见 Phase 3 章节）；`automation` 仍不解析、
-  不应用，只记录日志并刷新上述本地入站时间戳。仅 `command` 能驱动 `fan.setPower`。
-  TLS/证书校验、MQTT 用户名密码以外的认证、持久化会话（MQTT session，非 NVS 配置）、
-  自动化/其他组件控制均不在本阶段实现范围。
+  （版本门禁/持久化/`config_applied`，详见 Phase 3 章节）；`automation` 进入
+  `App::handleAutomationMessage()` → `AutomationController::accept()`（严格校验/版本
+  门禁/NVS/`automation_applied`/本地动作/`automation_executed`，详见 Phase 4 章节）。
+  仅 `command` 入站消息能驱动 `fan.setPower` 的 ACK→result 流程；本地 automation 只复用
+  同一风扇输出与状态，不伪造 command/ack/result。TLS/证书校验、MQTT 用户名密码以外的
+  认证、持久化 MQTT 会话（非 NVS 配置）、远程控制未实现外设等仍不在本阶段范围。
 
 ### 命令解析与严格校验
 
@@ -442,6 +545,16 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
   的到达/重发、30 s `sensor_fault` 限流、每秒/分钟级长稳发射与调度抖动、NVS 在真机
   掉电重启后的恢复（含写入失败/损坏回退）。`Preferences` 写入只在交叉编译中检查，
   未经硬件；`SensorHub` 的 Arduino/Wire 调用也没有硬件时序测试。
+- **Phase 4 本地自动化仅 host 逻辑/schema 与交叉编译验证**：未上板/未接真实 broker，
+  因而没有实测 retained automation 下发/重发、`automation_applied` correlationId 与
+  `automation_executed` 的现场时序、NVS 大记录（原始 JSON 快照）写入/断电恢复、离线
+  采样时 GPIO 动作与上线后 retained state 同步、长稳下 cooldown/迟滞/调度抖动。host
+  测试通过 mock 持久化/时间/动作验证引擎逻辑，不能替代这些硬件/集成验证。
+- **Phase 4 执行能力与模式边界**：只有 `fan.setPower` 有真实执行器；其余五种动作仅在
+  解析器白名单和（测试用）全能力模式中覆盖，实际能力掩码拒绝启用它们。`manual`/
+  `automatic` 切换及 manual→automatic 立即重建由 `AutomationController::setMode` 实现
+  并有 host 测试，但 ESP32 固件没有暴露修改 mode 的入站 command/其他路径，实际运行
+  为默认 automatic。`automation_executed`/state 在离线期间不排队补发。
 - **Phase3 环境覆盖构建未重跑**：本轮仅用编译器默认值构建；`APP_MQTT_HOST` 等构建
   环境覆盖的脚本在 Phase 2 验证过，Phase3 未再执行该构建路径。
 - **配置应用边界**：NVS 记录损坏/缺失会回退到 `appliedVersion=0` 与默认参数，不保留
@@ -458,10 +571,13 @@ Phase 3 的 illuminance 遥测来自 BH1750 环境光传感器，与可控 `ambi
   验证。升级/替换该库需重新检查这些点并遵守 GPLv3。
 - **明文传输**：仅 `mqtt://` 明文 TCP，无 TLS；生产环境需要额外 TLS 方案后再使用。
 - **不持久化的其它状态**：除运行配置（`appliedVersion`/`telemetryIntervalMs`/
-  `heartbeatIntervalMs`）写入 NVS 外，去重/命令缓存、`fanPower` 与遥测只在 RAM；
-  重启后默认 fan off、缓存清空，无法识别重启前的重复命令，也不恢复上次风扇状态。
-- **状态展示范围**：`ambient_light`、`buzzer`、`display`、`mode` 只是默认占位值，无远程
-  控制、无对应外设驱动；不要据此宣称这些能力已实现。
+  `heartbeatIntervalMs`）与已应用 automation 快照（`automation_cfg` + 其
+  `automationVersion`）写入 NVS 外，去重/命令缓存、`fanPower`、规则 active/冷却计时/
+  上次触发时间、mode 与遥测只在 RAM；重启后默认 fan off、规则运行态清空、缓存清空，
+  无法识别重启前的重复命令，也不恢复上次风扇状态。
+- **状态展示范围**：`ambient_light`、`buzzer`、`display` 只是默认占位值且没有对应
+  外设驱动；本地 automation 仅 fan 动作真正执行；`mode` 字段无外部可切换入口，运行
+  为默认 automatic。不要据此宣称这些能力已实现。
 - **队列满**：入站队列满时丢最旧消息，不会发送 `COMMAND_BUSY`；协议允许可选处理，
   但高突发下可能丢命令（后端按协议重试）。
 - **字段名偏差**：见上文，现行 schema 的 `data.state` 与任务口述的 `reportedState`
@@ -493,3 +609,14 @@ Phase 3 还需上板验证：boot 后按默认 5 s 看到 5 个 metric 的 `tele
 `telemetryIntervalMs` 变化、心跳随新 `heartbeatIntervalMs` 变化；下发等/低版本回
 success=true 且 `configVersion` 为当前值、NVS 不被重写；非法范围/字段或 NVS 写入失败
 回 success=false、`error.code="CONFIG_APPLY_FAILED"`、旧值不变；成功配置重启后仍生效。
+
+Phase 4 还需上板验证：发布 retained `automation`（合法新版本、rules 仅用
+`fan.setPower`）确认 `automation_applied` 的顶层 `correlationId` 等于入站 `messageId`，
+随后按 `priority/ruleId` 顺序本地驱动 GPIO26 与完整 retained state，并发出字段/
+`severity`/`ruleId`/`ruleVersion`/`edge`/`success` 正确的 `automation_executed`；
+确认同级/旧级只回 success=true 当前版本、不重置 active、不重复动作、不重写 NVS；
+非法/超 16 条/未知字段/未启用能力的更高版本回 `AUTOMATION_APPLY_FAILED` 且旧规则继续
+按旧运行态工作；重启后确认 automation 快照与版本由 NVS 恢复；断网仍能由采样触发本地
+fan 规则，上线后 state 同步且不补发离线自动化事件；验证迟滞/冷却边界、失败仍计入
+冷却以及 `onFalse` 空不耗冷却；如要宣称 ambient/buzzer/display 自动化，必须先实现
+对应执行器并启用能力掩码（当前未做）。

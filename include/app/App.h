@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "app/AppConfig.h"
+#include "app/Automation.hpp"
+#include "app/AutomationStore.h"
 #include "app/CommandHandler.hpp"
 #include "app/ConfigController.hpp"
 #include "app/ConfigStore.h"
@@ -41,6 +43,9 @@ class App {
   bool startMqttAttempt();
   bool processInbound(const MqttTransport::Inbound& inbound);
   bool handleConfigMessage(const std::string& payload);
+  bool handleAutomationMessage(const std::string& payload);
+  bool publishAutomationOutcomes(
+      const std::vector<AutomationOutcome>& outcomes);
   bool drainInboundQueue();
   bool serviceHeartbeatIfDue(uint32_t tick);
   bool serviceTelemetry(uint32_t tick);
@@ -55,11 +60,14 @@ class App {
   WifiTime wifiTime_;
   MqttTransport mqtt_;
   ConfigStore configStore_;
+  AutomationStore automationStore_;
   SensorHub sensors_;
 
   std::unique_ptr<Topics> topics_;
   std::unique_ptr<CommandHandler> handler_;
   std::unique_ptr<ConfigController> configController_;
+  std::unique_ptr<AutomationController> automationController_;
+  std::unique_ptr<DeviceActionExecutor> automationExecutor_;
   std::unique_ptr<TelemetryScheduler> telemetryScheduler_;
   SensorFaultLimiter sensorFaultLimiter_;
   RuntimeConfig runtimeConfig_{};
