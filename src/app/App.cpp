@@ -114,6 +114,7 @@ App::App(IClock& clock, INvsStore& nvsStore,
       provisioningPortal_(provisioningPortal),
       config_(kAppConfig),
       fan_(config_.hardware.fanGpio, config_.hardware.buzzerGpio),
+      ambientLight_(config_.panel.ws2812Gpio),
       provisioningStore_(nvsStore_),
       provisioningSession_(provisioningPortal_, provisioningStore_, clock_),
       reconnect_(config_.mqttTuning.reconnectInitialMs,
@@ -143,32 +144,15 @@ void App::begin() {
       "backend HTTP API is never called");
 
   fan_.begin();
+  buttons_.begin(config_.panel);
+  ambientLight_.begin();
+  ambientLight_.apply(state_);
 
-  // Runtime provisioning in NVS wins over build-time defaults. A corrupt or
-  // absent NVS record falls back to compiled defaults only if those validate.
-  StartupNetworkSelection selection =
-      resolveStartupNetwork(provisioningStore_, compiledProvisioningConfig());
-  if (!selection.usable()) {
-    Serial.printf(
-        "[config] no usable network configuration in NVS or compiled "
-        "defaults: %s\n",
-        selection.error.c_str());
-    Serial.println(
-        "[provision] entering non-blocking local setup portal; fan/buzzer "
-        "remain LOW");
-    enterProvisioningMode();
-    return;
-  }
-  const char* source = "NVS";
-  if (selection.source == StartupConfigSource::kCompiledDefaults) {
-    Serial.println(
-        "[config] no valid network provisioning record in NVS; trying "
-        "build-time defaults");
-    source = "compiled defaults";
-  }
-  applyNetworkConfig(std::move(selection.config), source);
-
+  // The OLED, the ambient light and the three buttons must work whether or
+  // not Wi-Fi, SNTP or EMQX is available. Start them before the provisioning
+  // branch so a board without a network record still shows sensor data.
   sensors_.begin(config_.sensors);
+  oled_.begin(config_.sensors);
 
   // Defaults come from compiled configuration; a persisted record replaces
   // them only after its magic, layout, CRC and ranges all validate.
@@ -210,6 +194,30 @@ void App::begin() {
       static_cast<unsigned>(restoredAutomation.rules.size()),
       automationRestored ? "NVS" : "defaults");
 
+  // Runtime provisioning in NVS wins over build-time defaults. A corrupt or
+  // absent NVS record falls back to compiled defaults only if those validate.
+  StartupNetworkSelection selection =
+      resolveStartupNetwork(provisioningStore_, compiledProvisioningConfig());
+  if (!selection.usable()) {
+    Serial.printf(
+        "[config] no usable network configuration in NVS or compiled "
+        "defaults: %s\n",
+        selection.error.c_str());
+    Serial.println(
+        "[provision] entering non-blocking local setup portal; fan/buzzer "
+        "remain LOW");
+    enterProvisioningMode();
+    return;
+  }
+  const char* source = "NVS";
+  if (selection.source == StartupConfigSource::kCompiledDefaults) {
+    Serial.println(
+        "[config] no valid network provisioning record in NVS; trying "
+        "build-time defaults");
+    source = "compiled defaults";
+  }
+  applyNetworkConfig(std::move(selection.config), source);
+
   topics_.reset(new Topics(config_.device.id));
   clientId_ = topics_->clientId();
   topicCommand_ = topics_->command();
@@ -243,12 +251,17 @@ void App::begin() {
 
 void App::loop() {
   serviceConsole();
+  const uint32_t tick = clock_.millis();
+  if (!serviceLocalPanel(tick)) {
+    failTransport("local panel state publish");
+    return;
+  }
   if (provisioningMode_) {
     serviceProvisioningLoop();
+    (void)serviceTelemetry(clock_.millis());
     return;
   }
 
-  const uint32_t tick = clock_.millis();
   const WifiLinkEvents net = wifiLink_->poll(tick);
 
   if (!net.connected) {
@@ -603,6 +616,72 @@ bool App::serviceHeartbeatIfDue(uint32_t tick) {
   return publishMessage(PublishChannel::Event, heartbeat);
 }
 
+// Three front-panel buttons drive the shared LocalPanel state machine. The
+// OLED is also refreshed here (at most every 200 ms) so it keeps showing
+// sensor data when Wi-Fi/MQTT is unavailable. A confirmed local change edits
+// state_ directly and publishes a fresh state snapshot when online.
+bool App::serviceLocalPanel(uint32_t tick) {
+  bool refreshDisplay = false;
+  const std::array<bool, 3> pressed = buttons_.poll(tick);
+  for (std::size_t i = 0; i < pressed.size(); ++i) {
+    if (!pressed[i]) {
+      continue;
+    }
+    const PanelAction action = localPanel_.onButton(
+        static_cast<PanelButton>(i), tick, state_);
+    if (action.clearProvisioning) {
+      Serial.println("[panel] B1 confirmed: clearing Wi-Fi/MQTT configuration");
+      if (!provisioningStore_.clear()) {
+        Serial.println(
+            "[panel] NVS clear/read-back verification failed; configuration "
+            "not changed");
+        refreshDisplay = true;
+        continue;
+      }
+      localPanel_.reset();
+      activeNetwork_ = ProvisioningConfig{};
+      enterProvisioningMode();
+      ambientLight_.apply(state_);
+      lastPanelDisplayMs_ = tick;
+      oled_.showLines(
+          buildPanelLines(state_, lastSensorSnapshot_, localPanel_));
+      return true;
+    }
+
+    if (action.stateChanged) {
+      Serial.printf(
+          "[panel] state ambientPower=%s brightness=%u rgb=%u,%u,%u\n",
+          state_.ambientPower ? "on" : "off",
+          static_cast<unsigned>(state_.ambientBrightness),
+          static_cast<unsigned>(state_.ambientRed),
+          static_cast<unsigned>(state_.ambientGreen),
+          static_cast<unsigned>(state_.ambientBlue));
+      ambientLight_.apply(state_);
+      if (online_) {
+        const std::string state =
+            buildStateJson(nextMessageId(), clock_.epochMs(), state_);
+        if (!publishMessage(PublishChannel::State, state)) {
+          return false;
+        }
+      }
+    }
+    if (action.stateChanged || action.pageChanged) {
+      refreshDisplay = true;
+    }
+  }
+  if (localPanel_.tick(tick)) {
+    refreshDisplay = true;
+  }
+  ambientLight_.apply(state_);
+  if (refreshDisplay ||
+      static_cast<uint32_t>(tick - lastPanelDisplayMs_) >= 200) {
+    lastPanelDisplayMs_ = tick;
+    oled_.showLines(
+        buildPanelLines(state_, lastSensorSnapshot_, localPanel_));
+  }
+  return true;
+}
+
 // Local sampling and DEVICE automation run regardless of connectivity. One
 // sample is in flight at a time; telemetry/sensor_fault events are published
 // only in an online session, with no buffering or catch-up after an outage.
@@ -623,6 +702,7 @@ bool App::serviceTelemetry(uint32_t tick) {
     return true;
   }
   telemetryInFlight_ = false;
+  lastSensorSnapshot_ = snapshot;
 
   // Local automation consumes the fresh snapshot even while offline. Invalid
   // readings are ignored by the controller, leaving runtime state unchanged.
@@ -766,6 +846,10 @@ void App::enterProvisioningMode() {
 }
 
 void App::startProvisioningPortal() {
+  const bool hasCurrentConfig =
+      !activeNetwork_.wifiSsid.empty() || !activeNetwork_.brokerHost.empty() ||
+      !activeNetwork_.deviceId.empty();
+  provisioningPortal_.setFormPrefill(activeNetwork_, hasCurrentConfig);
   if (provisioningSession_.begin(provisioningApName_)) {
     Serial.printf(
         "[provision] SoftAP SSID=%s (open, local setup only); open %s in a "
@@ -871,6 +955,7 @@ void App::handleConsoleCommand(const std::string& command) {
       return;
     }
     Serial.println("[provision] NVS network configuration cleared");
+    activeNetwork_ = ProvisioningConfig{};
     enterProvisioningMode();
     return;
   }

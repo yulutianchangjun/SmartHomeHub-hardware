@@ -2,6 +2,8 @@
 
 #include <string>
 
+#include "app/ProvisioningConfig.hpp"
+
 namespace app {
 
 // Result returned to the local portal. Messages are fixed, human-readable text
@@ -36,6 +38,11 @@ class IWifiProvisioning {
   virtual bool isRunning() const = 0;
   virtual std::string accessPointName() const = 0;
   virtual std::string portalUrl() const = 0;
+
+  // Optional, implementation-defined form prefill. Secrets must never be
+  // rendered back into the HTML; an implementation may use them only to keep
+  // unchanged password fields on submit. Transports without a form ignore it.
+  virtual void setFormPrefill(const ProvisioningConfig&, bool) {}
 };
 
 }  // namespace app

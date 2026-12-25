@@ -37,6 +37,25 @@
 #ifndef APP_BUZZER_GPIO
 #define APP_BUZZER_GPIO 25
 #endif
+// Front-panel buttons from the schematic ("功能按键模块"), all active-low:
+// B1=GPIO32 confirm, B2=GPIO33 select, B3=GPIO12 menu. B3 is a strapping pin
+// and is only ever configured as INPUT_PULLUP, never driven as an output.
+#ifndef APP_PANEL_B1_GPIO
+#define APP_PANEL_B1_GPIO 32
+#endif
+#ifndef APP_PANEL_B2_GPIO
+#define APP_PANEL_B2_GPIO 33
+#endif
+#ifndef APP_PANEL_B3_GPIO
+#define APP_PANEL_B3_GPIO 12
+#endif
+// Single WS2812B-B "氛围灯" on the schematic (D23 -> SN74AHCT125D -> DIN).
+#ifndef APP_WS2812_GPIO
+#define APP_WS2812_GPIO 23
+#endif
+#ifndef APP_OLED_I2C_ADDRESS
+#define APP_OLED_I2C_ADDRESS 0x3C
+#endif
 
 // ---------------------------------------------------------------------------
 // Wi-Fi and SNTP
@@ -95,136 +114,181 @@
 #define APP_HEARTBEAT_INTERVAL_MS 30000UL
 #endif
 
-namespace app {
+namespace app
+{
 
-struct WifiConfig {
-  const char* ssid;
-  const char* password;
-  const char* sntpServer;
-};
+  struct WifiConfig
+  {
+    const char *ssid;
+    const char *password;
+    const char *sntpServer;
+  };
 
-// Describes the EMQX MQTT broker endpoint, never a Spring Boot HTTP server.
-struct EmqxBrokerConfig {
-  const char* host;
-  std::uint16_t port;
-  const char* username;
-  const char* password;
-};
+  // Describes the EMQX MQTT broker endpoint, never a Spring Boot HTTP server.
+  struct EmqxBrokerConfig
+  {
+    const char *host;
+    std::uint16_t port;
+    const char *username;
+    const char *password;
+  };
 
-struct DeviceConfig {
-  const char* id;
-  const char* firmwareVersion;
-  std::uint32_t heartbeatIntervalMs;
-};
+  struct DeviceConfig
+  {
+    const char *id;
+    const char *firmwareVersion;
+    std::uint32_t heartbeatIntervalMs;
+  };
 
-struct HardwareConfig {
-  int fanGpio;
-  int buzzerGpio;
-};
+  struct HardwareConfig
+  {
+    int fanGpio;
+    int buzzerGpio;
+  };
 
-// Phase 3 sensor wiring (docs/hardware/GPIO_MAPPING.md and
-// HARDWARE_COMPONENTS.md). AHT20/BMP280/BH1750 share the I2C bus; the LD2410C
-// is sampled by its OUT pin only (GPIO27, input). Its active level is a board
-// assumption that still has to be confirmed on real hardware: set
-// presenceActiveHigh=false if this module's OUT idles high and pulls low on
-// presence. Addresses 0x38/0x23 are typical module addresses and are probed
-// again at boot; bmp280Address=0 auto-detects 0x76 then 0x77 by chip id.
-// UART2/GPIO16/17 are intentionally never configured.
-struct SensorConfig {
-  int i2cSdaGpio;
-  int i2cSclGpio;
-  std::uint32_t i2cClockHz;
-  std::uint8_t aht20Address;
-  std::uint8_t bmp280Address;
-  std::uint8_t bh1750Address;
-  int presenceGpio;
-  bool presenceActiveHigh;
-};
+  // Front panel peripherals: three buttons and one WS2812B. The 0.96" SSD1306
+  // shares the sensor I2C bus (GPIO21/22) and is probed at 0x3C then 0x3D.
+  struct PanelConfig
+  {
+    int confirmButtonGpio;
+    int selectButtonGpio;
+    int menuButtonGpio;
+    int ws2812Gpio;
+    std::uint8_t oledI2cAddress;
+  };
 
-struct MqttTuning {
-  std::uint16_t keepaliveSeconds;
-  std::uint32_t networkTimeoutMs;
-  std::uint32_t connectTimeoutMs;
-  std::uint32_t pollTimeoutMs;
-  std::uint32_t reconnectInitialMs;
-  std::uint32_t reconnectMaxMs;
-  std::uint32_t wifiKickIntervalMs;
-  std::size_t maxQueuedInbound;
-};
+  // Phase 3 sensor wiring (docs/hardware/GPIO_MAPPING.md and
+  // HARDWARE_COMPONENTS.md). AHT20/BMP280/BH1750 share the I2C bus; the LD2410C
+  // is sampled by its OUT pin only (GPIO27, input). Its active level is a board
+  // assumption that still has to be confirmed on real hardware: set
+  // presenceActiveHigh=false if this module's OUT idles high and pulls low on
+  // presence. Addresses 0x38/0x23 are typical module addresses and are probed
+  // again at boot; bmp280Address=0 auto-detects 0x76 then 0x77 by chip id.
+  // UART2/GPIO16/17 are intentionally never configured.
+  struct SensorConfig
+  {
+    int i2cSdaGpio;
+    int i2cSclGpio;
+    std::uint32_t i2cClockHz;
+    std::uint8_t aht20Address;
+    std::uint8_t bmp280Address;
+    std::uint8_t bh1750Address;
+    int presenceGpio;
+    bool presenceActiveHigh;
+  };
 
-inline constexpr WifiConfig kWifiConfig{APP_WIFI_SSID, APP_WIFI_PASSWORD,
-                                        APP_SNTP_SERVER};
-inline constexpr EmqxBrokerConfig kEmqxBrokerConfig{
-    APP_MQTT_HOST, static_cast<std::uint16_t>(APP_MQTT_PORT), APP_MQTT_USERNAME,
-    APP_MQTT_PASSWORD};
-inline constexpr DeviceConfig kDeviceConfig{
-    APP_DEVICE_ID, APP_FIRMWARE_VERSION,
-    static_cast<std::uint32_t>(APP_HEARTBEAT_INTERVAL_MS)};
-inline constexpr HardwareConfig kHardwareConfig{APP_FAN_GPIO, APP_BUZZER_GPIO};
-inline constexpr SensorConfig kSensorConfig{
-    /*i2cSdaGpio=*/21, /*i2cSclGpio=*/22, /*i2cClockHz=*/100000,
-    /*aht20Address=*/0x38, /*bmp280Address=*/0x00, /*bh1750Address=*/0x23,
-    /*presenceGpio=*/27, /*presenceActiveHigh=*/true};
-inline constexpr MqttTuning kMqttTuning{
-    /*keepaliveSeconds=*/30, /*networkTimeoutMs=*/15000,
-    /*connectTimeoutMs=*/25000, /*pollTimeoutMs=*/200,
-    /*reconnectInitialMs=*/1000, /*reconnectMaxMs=*/60000,
-    /*wifiKickIntervalMs=*/15000, /*maxQueuedInbound=*/8};
+  struct MqttTuning
+  {
+    std::uint16_t keepaliveSeconds;
+    std::uint32_t networkTimeoutMs;
+    std::uint32_t connectTimeoutMs;
+    std::uint32_t pollTimeoutMs;
+    std::uint32_t reconnectInitialMs;
+    std::uint32_t reconnectMaxMs;
+    std::uint32_t wifiKickIntervalMs;
+    std::size_t maxQueuedInbound;
+  };
 
-struct AppConfig {
-  WifiConfig wifi;
-  EmqxBrokerConfig emqxBroker;
-  DeviceConfig device;
-  HardwareConfig hardware;
-  SensorConfig sensors;
-  MqttTuning mqttTuning;
-};
+  inline constexpr WifiConfig kWifiConfig{APP_WIFI_SSID, APP_WIFI_PASSWORD,
+                                          APP_SNTP_SERVER};
+  inline constexpr EmqxBrokerConfig kEmqxBrokerConfig{
+      APP_MQTT_HOST, static_cast<std::uint16_t>(APP_MQTT_PORT), APP_MQTT_USERNAME,
+      APP_MQTT_PASSWORD};
+  inline constexpr DeviceConfig kDeviceConfig{
+      APP_DEVICE_ID, APP_FIRMWARE_VERSION,
+      static_cast<std::uint32_t>(APP_HEARTBEAT_INTERVAL_MS)};
+  inline constexpr HardwareConfig kHardwareConfig{APP_FAN_GPIO, APP_BUZZER_GPIO};
+  inline constexpr SensorConfig kSensorConfig{
+      /*i2cSdaGpio=*/21, /*i2cSclGpio=*/22, /*i2cClockHz=*/100000,
+      /*aht20Address=*/0x38, /*bmp280Address=*/0x00, /*bh1750Address=*/0x23,
+      /*presenceGpio=*/27, /*presenceActiveHigh=*/true};
+  inline constexpr PanelConfig kPanelConfig{
+      APP_PANEL_B1_GPIO, APP_PANEL_B2_GPIO, APP_PANEL_B3_GPIO,
+      APP_WS2812_GPIO, static_cast<std::uint8_t>(APP_OLED_I2C_ADDRESS)};
+  inline constexpr MqttTuning kMqttTuning{
+      /*keepaliveSeconds=*/30, /*networkTimeoutMs=*/15000,
+      /*connectTimeoutMs=*/25000, /*pollTimeoutMs=*/200,
+      /*reconnectInitialMs=*/1000, /*reconnectMaxMs=*/60000,
+      /*wifiKickIntervalMs=*/15000, /*maxQueuedInbound=*/8};
 
-inline constexpr AppConfig kAppConfig{kWifiConfig, kEmqxBrokerConfig,
-                                      kDeviceConfig, kHardwareConfig,
-                                      kSensorConfig, kMqttTuning};
-inline constexpr int kMqttBufferBytes = 8192;
+  struct AppConfig
+  {
+    WifiConfig wifi;
+    EmqxBrokerConfig emqxBroker;
+    DeviceConfig device;
+    HardwareConfig hardware;
+    SensorConfig sensors;
+    PanelConfig panel;
+    MqttTuning mqttTuning;
+  };
 
-static_assert(kHardwareConfig.fanGpio == 26,
-              "The verified fan output is GPIO26 (see docs/hardware).");
-static_assert(kHardwareConfig.buzzerGpio == 25,
-              "The verified buzzer is GPIO25 (see docs/hardware).");
-static_assert(kHardwareConfig.fanGpio != 12 && kHardwareConfig.buzzerGpio != 12,
-              "GPIO12 is a strapping pin and must never be initialized.");
-static_assert(APP_MQTT_PORT >= 1 && APP_MQTT_PORT <= 65535,
-              "APP_MQTT_PORT must be 1..65535.");
-static_assert(APP_HEARTBEAT_INTERVAL_MS >= 5000UL &&
-                  APP_HEARTBEAT_INTERVAL_MS <= 600000UL,
-              "APP_HEARTBEAT_INTERVAL_MS must be 5000..600000.");
-static_assert(kSensorConfig.i2cSdaGpio == 21 && kSensorConfig.i2cSclGpio == 22,
-              "Phase 3 I2C bus is fixed to SDA=GPIO21 / SCL=GPIO22.");
-static_assert(kSensorConfig.presenceGpio == 27,
-              "LD2410C OUT is sampled only on GPIO27.");
-static_assert(kSensorConfig.i2cClockHz >= 10000 &&
-                  kSensorConfig.i2cClockHz <= 400000,
-              "I2C clock must be 10k..400k Hz.");
-static_assert(kSensorConfig.aht20Address >= 0x08 &&
-                  kSensorConfig.aht20Address <= 0x77 &&
-                  kSensorConfig.bh1750Address >= 0x08 &&
-                  kSensorConfig.bh1750Address <= 0x77 &&
-                  (kSensorConfig.bmp280Address == 0 ||
-                   kSensorConfig.bmp280Address == 0x76 ||
-                   kSensorConfig.bmp280Address == 0x77),
-              "Sensor I2C addresses must be valid 7-bit addresses.");
-static_assert(kSensorConfig.presenceGpio != 12 &&
-                  kSensorConfig.i2cSdaGpio != 12 &&
-                  kSensorConfig.i2cSclGpio != 12 &&
-                  kSensorConfig.presenceGpio != 16 &&
-                  kSensorConfig.presenceGpio != 17 &&
-                  kSensorConfig.i2cSdaGpio != 16 &&
-                  kSensorConfig.i2cSdaGpio != 17 &&
-                  kSensorConfig.i2cSclGpio != 16 &&
-                  kSensorConfig.i2cSclGpio != 17,
-              "GPIO12 is forbidden and UART2 GPIO16/17 must stay untouched.");
+  inline constexpr AppConfig kAppConfig{kWifiConfig, kEmqxBrokerConfig,
+                                        kDeviceConfig, kHardwareConfig,
+                                        kSensorConfig, kPanelConfig,
+                                        kMqttTuning};
+  inline constexpr int kMqttBufferBytes = 8192;
 
-// Runtime validation for string settings using the same rules as local
-// provisioning. Empty/malformed values make App enter the non-blocking setup
-// portal (fan/buzzer LOW), not connect to an unknown broker.
-bool validateConfig(const AppConfig& config, std::string& error);
+  static_assert(kHardwareConfig.fanGpio == 26,
+                "The verified fan output is GPIO26 (see docs/hardware).");
+  static_assert(kHardwareConfig.buzzerGpio == 25,
+                "The verified buzzer is GPIO25 (see docs/hardware).");
+  static_assert(kHardwareConfig.fanGpio != 12 && kHardwareConfig.buzzerGpio != 12,
+                "Fan/buzzer must not share GPIO12 with the B3 menu input.");
+  static_assert(APP_MQTT_PORT >= 1 && APP_MQTT_PORT <= 65535,
+                "APP_MQTT_PORT must be 1..65535.");
+  static_assert(APP_HEARTBEAT_INTERVAL_MS >= 5000UL &&
+                    APP_HEARTBEAT_INTERVAL_MS <= 600000UL,
+                "APP_HEARTBEAT_INTERVAL_MS must be 5000..600000.");
+  static_assert(kSensorConfig.i2cSdaGpio == 21 && kSensorConfig.i2cSclGpio == 22,
+                "Phase 3 I2C bus is fixed to SDA=GPIO21 / SCL=GPIO22.");
+  static_assert(kSensorConfig.presenceGpio == 27,
+                "LD2410C OUT is sampled only on GPIO27.");
+  static_assert(kSensorConfig.i2cClockHz >= 10000 &&
+                    kSensorConfig.i2cClockHz <= 400000,
+                "I2C clock must be 10k..400k Hz.");
+  static_assert(kSensorConfig.aht20Address >= 0x08 &&
+                    kSensorConfig.aht20Address <= 0x77 &&
+                    kSensorConfig.bh1750Address >= 0x08 &&
+                    kSensorConfig.bh1750Address <= 0x77 &&
+                    (kSensorConfig.bmp280Address == 0 ||
+                     kSensorConfig.bmp280Address == 0x76 ||
+                     kSensorConfig.bmp280Address == 0x77),
+                "Sensor I2C addresses must be valid 7-bit addresses.");
+  static_assert(kPanelConfig.confirmButtonGpio == 32 &&
+                    kPanelConfig.selectButtonGpio == 33 &&
+                    kPanelConfig.menuButtonGpio == 12 &&
+                    kPanelConfig.ws2812Gpio == 23,
+                "Front-panel wiring is fixed by the schematic: B1=32 B2=33 "
+                "B3=12 WS2812=23.");
+  static_assert(kPanelConfig.oledI2cAddress == 0x3C ||
+                    kPanelConfig.oledI2cAddress == 0x3D,
+                "SSD1306 OLED address must be 0x3C or 0x3D.");
+  static_assert(kPanelConfig.confirmButtonGpio != kPanelConfig.selectButtonGpio &&
+                    kPanelConfig.confirmButtonGpio != kPanelConfig.menuButtonGpio &&
+                    kPanelConfig.selectButtonGpio != kPanelConfig.menuButtonGpio &&
+                    kPanelConfig.ws2812Gpio != kPanelConfig.confirmButtonGpio &&
+                    kPanelConfig.ws2812Gpio != kPanelConfig.selectButtonGpio &&
+                    kPanelConfig.ws2812Gpio != kPanelConfig.menuButtonGpio &&
+                    kPanelConfig.ws2812Gpio != kHardwareConfig.fanGpio &&
+                    kPanelConfig.ws2812Gpio != kHardwareConfig.buzzerGpio &&
+                    kPanelConfig.menuButtonGpio != kHardwareConfig.fanGpio &&
+                    kPanelConfig.menuButtonGpio != kHardwareConfig.buzzerGpio,
+                "Front-panel pins must not collide with fan/buzzer or each "
+                "other.");
+  static_assert(kSensorConfig.presenceGpio != 12 &&
+                    kSensorConfig.i2cSdaGpio != 12 &&
+                    kSensorConfig.i2cSclGpio != 12 &&
+                    kSensorConfig.presenceGpio != 16 &&
+                    kSensorConfig.presenceGpio != 17 &&
+                    kSensorConfig.i2cSdaGpio != 16 &&
+                    kSensorConfig.i2cSdaGpio != 17 &&
+                    kSensorConfig.i2cSclGpio != 16 &&
+                    kSensorConfig.i2cSclGpio != 17,
+                "Sensor pins must not use GPIO12 or UART2 GPIO16/17.");
 
-}  // namespace app
+  // Runtime validation for string settings using the same rules as local
+  // provisioning. Empty/malformed values make App enter the non-blocking setup
+  // portal (fan/buzzer LOW), not connect to an unknown broker.
+  bool validateConfig(const AppConfig &config, std::string &error);
+
+} // namespace app

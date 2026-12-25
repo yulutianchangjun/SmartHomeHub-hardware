@@ -2,9 +2,10 @@
 
 本目录是 SmartHomeHub 终端的 ESP32（`esp32dev`，Arduino framework）固件。它保留了
 Phase 2–4 已实现的风扇控制、环境采样与 `telemetry`、运行配置、DEVICE 本地自动化及
-MQTT 5.0 线上协议；**本轮（Phase 7 启动前工作）只增加设备本地的配网/配置入口、
-NVS 持久化和抽象接口，没有增加新的线上消息类型，没有改动 `docs/` 或协议 schema。**
-线上行为仍只有已存在的主题与消息契约。
+MQTT 5.0 线上协议，Phase 7 增加设备本地配网/NVS 与抽象接口；**Phase 8 再增加
+B1/B2/B3 本地面板、SSD1306 离线状态显示、WS2812B 氛围灯和配网页预填**。Phase 8
+没有增加新的线上消息类型，也没有改变协议 schema 或后端行为；线上仍只有既有主题
+与消息契约。详细边界见 [PHASE8_VERIFICATION.md](../docs/development/PHASE8_VERIFICATION.md)。
 
 **网络拓扑（不是“固件连 Spring 后端”）**
 
@@ -31,15 +32,15 @@ EMQX broker、deviceId、SNTP，保存后写入 NVS、回读校验并重启。�
 115200 串口输入 `provision` 重新打开配网，`clear` 清除 NVS 网络记录；也支持
 `help`、`status`、`reboot`。详见下文“配置与本地配网”。
 
-**验证边界（请先读）**：本轮在 Windows 本机只完成了 `pio test -e host`（66/66）
-与 `pio run -e esp32dev` 交叉编译。**没有**烧录、串口真机启动、连接真实 EMQX、
-手机浏览器操作配网门户、真实 Wi-Fi 关联/DHCP、SNTP 校时、MQTT 握手/PUBACK、LWT
-或 GPIO 电压测量；也**未实测** I²C 传感器、LD2410C 或 NVS 掉电恢复。详细数字和
-未验证项见下。
+**验证边界（请先读）**：截至 Phase 8，本轮在 Windows 本机只完成了 `pio test -e host`
+（**93/93**）与 `pio run -e esp32dev` 交叉编译。**没有**烧录、串口真机启动、连接
+真实 EMQX、手机浏览器操作配网门户、真实 Wi-Fi 关联/DHCP、SNTP 校时、MQTT
+握手/PUBACK、LWT 或 GPIO 电压测量；也**未实测** I²C 传感器、LD2410C、SSD1306、
+WS2812B、实体按键或 NVS 掉电恢复。详细数字和未验证项见下。
 
 模块概览：`src/main.cpp` 仍是 19 行，`setup()` / `loop()` 仅调用 `app::App::instance()`
 的 `begin()` / `loop()`。共享纯逻辑在 `lib/app_core`；ESP32 硬件适配在 `src/app/`。
-host Unity 用例共 66 个：Phase 2 15、Phase 3 15、Phase 4 15、Phase 7 新增 21。
+host Unity 用例共 93 个：Phase 2 15、Phase 3 15、Phase 4 15、Phase 7 21、Phase 8 新增 27。
 
 ## 目录
 
@@ -63,6 +64,10 @@ host Unity 用例共 66 个：Phase 2 15、Phase 3 15、Phase 4 15、Phase 7 新
 | `lib/app_core/src/app/ProvisioningStore.hpp`、`ProvisioningStore.cpp` | NVS 配网存储：staging→擦除旧记录→写新记录→回读校验/失败回退；`resolveStartupNetwork()` 启动选择 |
 | `lib/app_core/src/app/ProvisioningSession.hpp`、`ProvisioningSession.cpp` | 门户与 App 共用的 host 可测编排：表单→校验→保存/清除→延迟重启调度 |
 | `lib/app_core/src/app/ReconnectScheduler.hpp`、`ReconnectScheduler.cpp` | wrap-safe 重连退避（1 s 起翻倍、60 s 上限、0–25% 抖动、链路事件重置） |
+| `lib/app_core/src/app/LocalControl.{hpp,cpp}` | Phase 8 host 可测面板状态机：40 ms 去抖、B1/B2/B3 菜单与确认/取消、15 s 超时、颜色/亮度预置、OLED 八行文案 |
+| `include/app/Esp32Buttons.h`、`src/app/Esp32Buttons.cpp` | Phase 8 三个按键输入（B1=GPIO32、B2=GPIO33、B3=GPIO12，低有效内部上拉），只上报去抖后按下沿 |
+| `include/app/Esp32OledDisplay.h`、`src/app/Esp32OledDisplay.cpp` | Phase 8 SSD1306 128×64 I²C（与传感器共享 21/22）显示适配，0x3C/0x3D 探测，无屏不阻塞 |
+| `include/app/Ws2812AmbientLight.h`、`src/app/Ws2812AmbientLight.cpp` | Phase 8 单像素 WS2812B（GPIO23）适配，按 ambientPower/亮度缩放并去重 |
 | `lib/app_core/src/app/Protocol.{hpp,cpp}`、`CommandHandler`、`Telemetry`、`SensorMath`、`ConfigController`、`TelemetryRuntime`、`Automation` | Phase 2–4 原有共享逻辑，保持协议形状与语义；host 可编译 |
 | `lib/wolfMQTT/` | 随仓库携带的 wolfMQTT `2.2.0` 源（GPL-3.0-or-later），启用 `WOLFMQTT_V5` |
 | `include/secrets.example.h` | 可选的编译期预置示例，复制为被忽略的 `include/secrets.h`；无真实密钥。**日常配网不编辑此文件** |
@@ -70,6 +75,7 @@ host Unity 用例共 66 个：Phase 2 15、Phase 3 15、Phase 4 15、Phase 7 新
 | `test/test_phase3/test_main.cpp` | Phase 3 Unity host 用例 15 个 |
 | `test/test_phase4/test_main.cpp` | Phase 4 Unity host 用例 15 个 |
 | `test/test_phase7/test_main.cpp` | 本轮 Phase 7 新增 21 个 host 用例：表单解析/校验、NVS 记录完整性、存储失败注入与回退、启动选择、非阻塞会话/重启、重连、接口可替换性 |
+| `test/test_phase8/test_main.cpp` | Phase 8 新增 27 个 host 用例：去抖、按钮状态机、超时、颜色/亮度确认与预览、OLED 菜单/传感器无效读数/`Presence`、配对；`test_phase8` 可通过 `pio test -e host -f test_phase8` 单跑 |
 | `scripts/load_build_config.py` | 可选：从 `APP_*` 环境变量注入编译宏，并补 Arduino-ESP32 Networking include 路径；不设置 env 不会失败 |
 | `scripts/validate_outputs.py` | 用 `jsonschema` 校验 `.pio/schema-validation/*.jsonl` 中的样例载荷 |
 | `.gitignore` | 忽略 `.pio/`、`include/secrets.h`、`*.log` 等生成物 |
@@ -497,6 +503,47 @@ test_phase7` 单独运行同样通过）：
 未在 host 上执行的部分：`Esp32WifiProvisioning` 的 WebServer/DNSServer、真实 SoftAP
 关联、`Preferences` 实际写读/掉电恢复、`WifiTime`、`MqttTransport` 的网络行为。上述
 结论均来自 host fake 与交叉编译，**不能当作真机或真实 EMQX 集成验证**。
+
+## Phase 8：本地面板、离线 OLED/氛围灯与配网页预填（仅 host 测试与交叉编译）
+
+**硬件依据**：按原理图 B1 在 GPIO32、B2 在 GPIO33、B3 在 D12/GPIO12（低有效，内部
+上拉）。0.96 寸 SSD1306 128×64 与 AHT20/BMP280/BH1750 共用 I²C GPIO21(SDA)/22(SCL)；
+WS2812B 单灯数据经 SN74AHCT125D 接 GPIO23。OLED 在 0x3C 探测，失败再试 0x3D；未
+找到/初始化失败只关闭显示，不阻止传感器、联网或按键主循环。**没有实体按钮、屏幕或
+灯的真机证据，也没有测量 GPIO12 strapping 的电气影响**。
+
+**按键/菜单**（`LocalControl` 纯逻辑；`App::serviceLocalPanel` 在主循环联网分支之前调用）：
+
+- 去抖 40 ms，只接受稳定后的释放→按下沿；输入低电平表示按下。
+- Dashboard 按 **B3** 进入 `RESET WIFI CONFIG?`：**B1 确认**（清 `ProvisioningStore`，
+  成功后进入配网门户；失败不改配置）、**B2 取消**回 Dashboard、**B3** 继续到
+  `AMBIENT LIGHT POWER`。该页 **B2 开灯 / B1 关灯**并回 Dashboard，**B3** 到颜色页。
+- 颜色页 `COLOR SELECT`：B2 循环预览 8 色（RED/ORANGE/YELLOW/GREEN/CYAN/BLUE/
+  PURPLE/WHITE，RGB 见 `kLocalColorOptions`），B1 确认颜色回 Dashboard，B3 不确认颜色
+  直接到亮度页。亮度页 `BRIGHTNESS`：B2 循环预览 10/25/50/75/100%，B1 确认亮度回
+  Dashboard，B3 回 Dashboard（保持原值）。菜单 15 s 无操作自动回 Dashboard。
+- 确认后的灯功率/颜色/亮度直接改内存 `DeviceState` 并立即 `ambientLight_.apply`；
+  在线时发布完整 state，离线不改网络缓存/不补发；没有新增命令或能力。
+
+**离线显示/氛围灯**：`buildPanelLines` 固定 8 行 × 最多 21 列 ASCII；Dashboard 显示
+`SmartHomeHub`、T/H、P/L、Presence、`FAN.. AMB.. <亮度>%`、RGB 与 `B3: MENU`，无效
+读数显示 `--`。OLED 计时刷新最多每 200 ms 一次（内容相同不重画）。WS2812B 用
+Adafruit NeoPixel（GRB、800 kHz）；`ambientPower=false` 熄灭，开灯按亮度
+`(color * brightness + 50) / 100` 缩放，默认亮度 100、白色。App 每个 loop 调
+`ambientLight_.apply(state_)` 且驱动缓存去重；进入配网模式后两者仍继续工作。
+
+**配网页预填**：`IWifiProvisioning::setFormPrefill` 是带默认空实现的接口；ESP32 门户
+渲染时预填当前 Wi‑Fi SSID、brokerHost、brokerPort、brokerUsername、deviceId、
+SNTP server，两个密码框只以 placeholder 说明“已设置/留空保持”，不把密码值写进
+HTML；提交空密码时沿用已保存密码。串口 `provision` 打开门户也使用当前配置。
+
+**本轮依赖**：`platformio.ini` 声明 `Adafruit SSD1306` 与 `Adafruit NeoPixel`
+（`Adafruit GFX Library` 由 SSD1306 自动拉取）；首次构建因未声明 SSD1306 失败，
+补声明后 `pio run -e esp32dev` SUCCESS（319.40 s，RAM 53,964 B/16.5%、Flash
+1,204,441 B/91.9%）。`pio test -e host` **93/93 PASSED**（phase8 27 项单跑也通过），
+`python scripts/validate_outputs.py` OK，`git diff --check` exit 0。证据：
+[docs/development/evidence/phase8](../docs/development/evidence/phase8/host-test.log)、
+[PHASE8_VERIFICATION.md](../docs/development/PHASE8_VERIFICATION.md)。
 
 ## 协议实现
 

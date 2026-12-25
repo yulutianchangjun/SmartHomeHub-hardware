@@ -11,12 +11,15 @@
 #include "app/CommandHandler.hpp"
 #include "app/ConfigController.hpp"
 #include "app/ConfigStore.h"
+#include "app/Esp32Buttons.h"
+#include "app/Esp32OledDisplay.h"
 #include "app/FanControl.h"
 #include "app/IClock.h"
 #include "app/IMqttTransport.h"
 #include "app/INvsStore.h"
 #include "app/IWifiLink.h"
 #include "app/IWifiProvisioning.h"
+#include "app/LocalControl.hpp"
 #include "app/ProvisioningConfig.hpp"
 #include "app/ProvisioningSession.hpp"
 #include "app/ProvisioningStore.hpp"
@@ -25,6 +28,7 @@
 #include "app/SensorHub.h"
 #include "app/Telemetry.hpp"
 #include "app/TelemetryRuntime.hpp"
+#include "app/Ws2812AmbientLight.h"
 
 namespace app {
 
@@ -59,6 +63,7 @@ class App {
   bool drainInboundQueue();
   bool serviceHeartbeatIfDue(uint32_t tick);
   bool serviceTelemetry(uint32_t tick);
+  bool serviceLocalPanel(uint32_t tick);
   void scheduleReconnect();
   void failTransport(const char* where);
   void runOnlineLoop(uint32_t tick);
@@ -78,6 +83,7 @@ class App {
   ProvisioningConfig activeNetwork_{};
   AppConfig config_;
   FanControl fan_;
+  Ws2812AmbientLight ambientLight_;
   std::unique_ptr<IWifiLink> wifiLink_;
   std::unique_ptr<IMqttTransport> mqtt_;
   ProvisioningStore provisioningStore_;
@@ -86,6 +92,11 @@ class App {
   ConfigStore configStore_;
   AutomationStore automationStore_;
   SensorHub sensors_;
+  Esp32Buttons buttons_;
+  Esp32OledDisplay oled_;
+  LocalPanel localPanel_;
+  SensorSnapshot lastSensorSnapshot_{};
+  uint32_t lastPanelDisplayMs_ = 0;
 
   std::unique_ptr<Topics> topics_;
   std::unique_ptr<CommandHandler> handler_;

@@ -31,23 +31,24 @@ code{background:#eef3f8;padding:1px 4px;border-radius:4px}
 <section>
 <p>这是设备临时开启的配网 AP 页面。保存后设备会重启，连接所填 Wi-Fi 并连接所填的
 <strong>EMQX MQTT Broker</strong>。固件只通过 MQTT broker 与后端交换消息，不访问后端 HTTP API。</p>
+<p class="hint">{{prefillNotice}}</p>
 <form method="POST" action="/save">
 <label for="wifiSsid">Wi-Fi SSID（区分大小写）</label>
-<input id="wifiSsid" name="wifiSsid" maxlength="32" required autocomplete="off" autocapitalize="none">
+<input id="wifiSsid" name="wifiSsid" maxlength="32" required autocomplete="off" autocapitalize="none" value="{{wifiSsid}}">
 <label for="wifiPassword">Wi-Fi 密码（开放网络留空）</label>
-<input id="wifiPassword" name="wifiPassword" type="password" maxlength="64" autocomplete="new-password">
+<input id="wifiPassword" name="wifiPassword" type="password" maxlength="64" autocomplete="new-password" placeholder="{{wifiPasswordHint}}">
 <label for="brokerHost">EMQX MQTT Broker 主机名或 IPv4</label>
-<input id="brokerHost" name="brokerHost" maxlength="253" required placeholder="broker.emqx.io" autocapitalize="none" autocomplete="off">
+<input id="brokerHost" name="brokerHost" maxlength="253" required placeholder="broker.emqx.io" autocapitalize="none" autocomplete="off" value="{{brokerHost}}">
 <label for="brokerPort">EMQX MQTT 端口</label>
-<input id="brokerPort" name="brokerPort" type="number" min="1" max="65535" value="1883" required>
+<input id="brokerPort" name="brokerPort" type="number" min="1" max="65535" value="{{brokerPort}}" required>
 <label for="brokerUsername">MQTT 用户名（如 broker 需要）</label>
-<input id="brokerUsername" name="brokerUsername" maxlength="128" autocomplete="off">
+<input id="brokerUsername" name="brokerUsername" maxlength="128" autocomplete="off" value="{{brokerUsername}}">
 <label for="brokerPassword">MQTT 密码（如 broker 需要）</label>
-<input id="brokerPassword" name="brokerPassword" type="password" maxlength="128" autocomplete="new-password">
+<input id="brokerPassword" name="brokerPassword" type="password" maxlength="128" autocomplete="new-password" placeholder="{{brokerPasswordHint}}">
 <label for="deviceId">Device ID（3-32 位小写字母、数字、连字符）</label>
-<input id="deviceId" name="deviceId" maxlength="32" required placeholder="esp32-main" autocapitalize="none" autocomplete="off">
+<input id="deviceId" name="deviceId" maxlength="32" required placeholder="esp32-main" autocapitalize="none" autocomplete="off" value="{{deviceId}}">
 <label for="sntpServer">SNTP 服务器</label>
-<input id="sntpServer" name="sntpServer" maxlength="253" value="pool.ntp.org" autocapitalize="none" autocomplete="off">
+<input id="sntpServer" name="sntpServer" maxlength="253" value="{{sntpServer}}" autocapitalize="none" autocomplete="off">
 <button type="submit">保存并重启</button>
 </form>
 <form method="POST" action="/clear" onsubmit="return confirm('确定清除 NVS 中保存的配网配置吗？');">
@@ -55,6 +56,9 @@ code{background:#eef3f8;padding:1px 4px;border-radius:4px}
 </form>
 </section>
 <section class="hint">
+<p>回填规则：只回填 SSID、broker 主机/端口/用户名、deviceId、SNTP 等非敏感当前值；
+Wi-Fi 与 MQTT 密码永不回显。密码框留空表示保持已保存的密码，要改成开放网络/无密码请在保存前清除配置。
+点击“清除已保存的配置”后设备会重启并回到首次配网状态。</p>
 <p>字段规则：SSID 为 1-32 字节；Wi-Fi 密码留空（开放）或 8-63 个可打印 ASCII 字符 / 64 位十六进制；
 brokerHost 只填主机名或 IPv4（不带 mqtt://、端口或路径）；brokerPort 为 1-65535。
 deviceId 必须与后端为设备登记的一致。保存后配置写入 NVS 并回读校验，重启前不会生效。</p>
@@ -79,11 +83,11 @@ std::string escapeHtml(const std::string& input) {
   return out;
 }
 
-std::string encodeComponent(const String& value) {
+std::string encodeComponentText(const std::string& value) {
   static const char kHex[] = "0123456789ABCDEF";
   std::string out;
-  out.reserve(static_cast<std::size_t>(value.length()));
-  for (std::size_t i = 0; i < static_cast<std::size_t>(value.length()); ++i) {
+  out.reserve(value.size());
+  for (std::size_t i = 0; i < value.size(); ++i) {
     const unsigned char c = static_cast<unsigned char>(value[i]);
     if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
         (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
@@ -96,6 +100,48 @@ std::string encodeComponent(const String& value) {
     }
   }
   return out;
+}
+
+std::string encodeComponent(const String& value) {
+  return encodeComponentText(std::string(value.c_str(), value.length()));
+}
+
+void replaceAll(std::string& text, const std::string& token,
+                const std::string& value) {
+  std::size_t position = 0;
+  while ((position = text.find(token, position)) != std::string::npos) {
+    text.replace(position, token.size(), value);
+    position += value.size();
+  }
+}
+
+// Fill a submitted password field only when the browser submitted it empty.
+// This preserves the saved secret without ever sending it to the page.
+void fillBlankField(std::string& body, const char* name, const std::string& value) {
+  const std::string needle = std::string(name) + "=";
+  std::size_t position = 0;
+  while (position < body.size()) {
+    const std::size_t found = body.find(needle, position);
+    if (found == std::string::npos) {
+      break;
+    }
+    if (found == 0 || body[found - 1] == '&') {
+      const std::size_t valueStart = found + needle.size();
+      const std::size_t valueEnd = body.find('&', valueStart);
+      const std::size_t end =
+          valueEnd == std::string::npos ? body.size() : valueEnd;
+      if (end == valueStart) {
+        body.insert(valueStart, encodeComponentText(value));
+      }
+      return;
+    }
+    position = found + 1;
+  }
+  if (!body.empty()) {
+    body.push_back('&');
+  }
+  body += needle;
+  body += encodeComponentText(value);
 }
 
 std::string buildResultPage(const ProvisioningResponse& response) {
@@ -189,7 +235,59 @@ void Esp32WifiProvisioning::end() {
 
 void Esp32WifiProvisioning::handleRoot() {
   server_.sendHeader("Cache-Control", "no-store");
-  server_.send_P(200, PSTR("text/html; charset=utf-8"), kPortalPage);
+  const std::string page = renderPortalPage();
+  server_.send(200, "text/html; charset=utf-8", String(page.c_str()));
+}
+
+void Esp32WifiProvisioning::setFormPrefill(const ProvisioningConfig& config,
+                                           bool available) {
+  formPrefill_ = available ? config : ProvisioningConfig{};
+  hasFormPrefill_ = available;
+}
+
+std::string Esp32WifiProvisioning::renderPortalPage() const {
+  std::string page(kPortalPage);
+  const std::string wifiSsid =
+      hasFormPrefill_ ? escapeHtml(formPrefill_.wifiSsid) : "";
+  const std::string brokerHost =
+      hasFormPrefill_ ? escapeHtml(formPrefill_.brokerHost) : "";
+  const std::string brokerUsername =
+      hasFormPrefill_ ? escapeHtml(formPrefill_.brokerUsername) : "";
+  const std::string deviceId =
+      hasFormPrefill_ ? escapeHtml(formPrefill_.deviceId) : "";
+  const std::string sntpServer =
+      hasFormPrefill_ && !formPrefill_.sntpServer.empty()
+          ? escapeHtml(formPrefill_.sntpServer)
+          : std::string(kDefaultProvisioningSntpServer);
+  const std::string brokerPort =
+      std::to_string(hasFormPrefill_ ? formPrefill_.brokerPort : 1883);
+
+  const std::string wifiPasswordHint =
+      hasFormPrefill_
+          ? (formPrefill_.wifiPassword.empty() ? "已保存：开放网络（未设置密码）"
+                                               : "已保存；留空保持不变")
+          : "开放网络留空";
+  const std::string brokerPasswordHint =
+      hasFormPrefill_
+          ? (formPrefill_.brokerPassword.empty() ? "未设置（留空）"
+                                                 : "已保存；留空保持不变")
+          : "如 broker 需要";
+  const std::string notice =
+      hasFormPrefill_
+          ? "已预填当前配置（密码不回显）。密码留空表示保持原值；"
+            "需要更改某个密码时，请输入新值。"
+          : "当前没有可回填的已保存配置；可完整填写，或选择下方清除配置。";
+
+  replaceAll(page, "{{prefillNotice}}", notice);
+  replaceAll(page, "{{wifiSsid}}", wifiSsid);
+  replaceAll(page, "{{wifiPasswordHint}}", wifiPasswordHint);
+  replaceAll(page, "{{brokerHost}}", brokerHost);
+  replaceAll(page, "{{brokerPort}}", brokerPort);
+  replaceAll(page, "{{brokerUsername}}", brokerUsername);
+  replaceAll(page, "{{brokerPasswordHint}}", brokerPasswordHint);
+  replaceAll(page, "{{deviceId}}", deviceId);
+  replaceAll(page, "{{sntpServer}}", sntpServer);
+  return page;
 }
 
 std::string Esp32WifiProvisioning::collectSubmittedBody() {
@@ -224,12 +322,26 @@ void Esp32WifiProvisioning::handleSave() {
     sendResult(unavailable);
     return;
   }
-  const std::string body = collectSubmittedBody();
+  std::string body = collectSubmittedBody();
   if (body.size() > kProvisioningFormMaxBytes) {
     ProvisioningResponse tooLarge;
     tooLarge.message = "请求过大：表单超过 4096 字节上限。";
     sendResult(tooLarge);
     return;
+  }
+  if (hasFormPrefill_) {
+    if (!formPrefill_.wifiPassword.empty()) {
+      fillBlankField(body, "wifiPassword", formPrefill_.wifiPassword);
+    }
+    if (!formPrefill_.brokerPassword.empty()) {
+      fillBlankField(body, "brokerPassword", formPrefill_.brokerPassword);
+    }
+    if (body.size() > kProvisioningFormMaxBytes) {
+      ProvisioningResponse tooLarge;
+      tooLarge.message = "请求过大：表单超过 4096 字节上限。";
+      sendResult(tooLarge);
+      return;
+    }
   }
   sendResult(handler_->onSave(body));
 }

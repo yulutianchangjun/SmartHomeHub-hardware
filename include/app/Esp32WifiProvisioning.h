@@ -26,6 +26,8 @@ class Esp32WifiProvisioning final : public IWifiProvisioning {
   bool isRunning() const override { return running_; }
   std::string accessPointName() const override { return accessPointName_; }
   std::string portalUrl() const override { return portalUrl_; }
+  void setFormPrefill(const ProvisioningConfig& config,
+                      bool available) override;
 
  private:
   void handleRoot();
@@ -34,6 +36,7 @@ class Esp32WifiProvisioning final : public IWifiProvisioning {
   void handleNotFound();
   void sendResult(const ProvisioningResponse& response);
   std::string collectSubmittedBody();
+  std::string renderPortalPage() const;
 
   WebServer server_;
   DNSServer dns_;
@@ -41,6 +44,8 @@ class Esp32WifiProvisioning final : public IWifiProvisioning {
   bool running_ = false;
   std::string accessPointName_;
   std::string portalUrl_;
+  ProvisioningConfig formPrefill_;
+  bool hasFormPrefill_ = false;
 };
 
 }  // namespace app
